@@ -338,7 +338,7 @@ func (g *gateway) bridge(ctx context.Context, l zerolog.Logger, call *meowcaller
 	}()
 }
 
-// callerID turns the caller's LID into a dialable number and a display name, best effort.
+// callerID turns the caller's LID into a +E.164 number and a display name, best effort.
 func (g *gateway) callerID(ctx context.Context, peer types.JID) (number, name string) {
 	jid := peer.ToNonAD()
 	if jid.Server == types.HiddenUserServer {
@@ -347,10 +347,13 @@ func (g *gateway) callerID(ctx context.Context, peer types.JID) (number, name st
 		}
 	}
 	number = jid.User
+	if jid.Server == types.DefaultUserServer {
+		number = "+" + number // E.164, so the phone matches it to its contacts
+	}
 	if c, err := g.wa.Store.Contacts.GetContact(ctx, jid); err == nil {
 		name = cmp.Or(c.FullName, c.PushName, c.BusinessName)
 	}
-	return number, cmp.Or(name, number)
+	return number, name // empty name lets the phone show its own contact name
 }
 
 func param(k, v string) sip.HeaderParams {

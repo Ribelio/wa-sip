@@ -197,6 +197,14 @@ func connect(ctx context.Context, storePath string) (*whatsmeow.Client, *meowcal
 	if wa.Store.ID == nil {
 		return nil, nil, fmt.Errorf("%s is not paired; run: wa-sip pair -store %s", storePath, storePath)
 	}
+	// Offers from a LID carry the caller's phone number (caller_pn). Store the pair so
+	// caller ID works for contacts the device has never synced; registered before
+	// meowcaller so the mapping is there when it hands us the call.
+	wa.AddEventHandler(func(evt any) {
+		if o, ok := evt.(*events.CallOffer); ok {
+			wa.StoreLIDPNMapping(ctx, o.CallCreator.ToNonAD(), o.CallCreatorAlt.ToNonAD())
+		}
+	})
 	mc := meowcaller.NewClient(wa, meowcaller.WithLogger(*zerolog.Ctx(ctx)))
 	if err := wa.Connect(); err != nil {
 		return nil, nil, fmt.Errorf("connect: %w", err)
