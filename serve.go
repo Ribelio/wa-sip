@@ -106,7 +106,6 @@ type gateway struct {
 
 	mu      sync.Mutex
 	contact *sip.Uri // where the phone said it can be reached
-	expires time.Time
 }
 
 // onRegister is the whole registrar: one account, one contact, kept in memory.
@@ -127,16 +126,17 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 	} else if h := req.GetHeader("Expires"); h != nil {
 		secs, _ = strconv.Atoi(h.Value())
 	}
-	// shortcut: registrations live in memory; capping them makes the phone
-	// re-register within 5 min of a restart. Persist them if that is too slow.
-	secs = min(secs, 300)
+	// The phone's own expiry is kept: capping it at 5 min made the gateway forget a
+	// dozing Android Linphone between refreshes and reject calls.
+	// shortcut: the registration lives in memory, so a restart forgets the phone until
+	// it re-registers; persist it if restarts start missing calls.
 	g.mu.Lock()
 	if secs <= 0 {
 		g.contact = nil
 		g.log.Info().Msg("phone unregistered")
 	} else {
 		addr := c.Address.Clone()
-		g.contact, g.expires = addr, time.Now().Add(time.Duration(secs)*time.Second)
+		g.contact = addr
 		g.log.Info().Str("contact", addr.String()).Int("expires_s", secs).Msg("phone registered")
 		res.AppendHeader(&sip.ContactHeader{Address: *addr, Params: param("expires", strconv.Itoa(secs))})
 	}
@@ -144,10 +144,12 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 	tx.Respond(res)
 }
 
+// phone is the last contact the phone registered, even past its expiry: a phone that
+// missed a refresh is often still reachable, and the INVITE times out if it is not.
 func (g *gateway) phone() *sip.Uri {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.contact == nil || time.Now().After(g.expires) {
+	if g.contact == nil {
 		return nil
 	}
 	return g.contact.Clone()
