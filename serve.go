@@ -1,0 +1,350 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/emiago/diago"
+	"github.com/emiago/diago/media"
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
+	whatsmeow "github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/types"
+	meowcaller "github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
+)
+
+const (
+	realm       = "wa-sip"
+	ringTimeout = 45 * time.Second
+)
+
+func runServe(ctx context.Context, args []string) error {
+	fs, storePath := newFlags("serve",
+		"Bridge WhatsApp 1:1 voice calls to one SIP phone. The phone registers with -user and\nthe password from $WA_SIP_PASSWORD. Incoming WhatsApp calls ring it; dialing a phone\nnumber (digits, country code first) from it places a WhatsApp call. One call at a time.",
+		"WA_SIP_PASSWORD=... wa-sip serve -store state/wa-sip.db -ip 10.0.0.2 -user goon")
+	ip := fs.String("ip", "", "address to bind SIP and RTP on, and to advertise to the phone (required)")
+	port := fs.Int("port", 5060, "SIP port (UDP)")
+	user := fs.String("user", "", "SIP username the phone registers with (required)")
+	rtpPorts := fs.String("rtp-ports", "10000-10019", "UDP port range for call audio")
+	fs.Parse(args)
+	password := os.Getenv("WA_SIP_PASSWORD")
+	if *ip == "" || *user == "" || password == "" {
+		return errors.New("serve needs -ip, -user and $WA_SIP_PASSWORD (see wa-sip serve -h)")
+	}
+	lo, hi, ok := strings.Cut(*rtpPorts, "-")
+	media.RTPPortStart, _ = strconv.Atoi(lo)
+	media.RTPPortEnd, _ = strconv.Atoi(hi)
+	if !ok || media.RTPPortStart <= 0 || media.RTPPortEnd <= media.RTPPortStart {
+		return fmt.Errorf("bad -rtp-ports %q, want LOW-HIGH", *rtpPorts)
+	}
+
+	media.SDPCodecPreferLocalOrder = 1 // answer with our order: G.722 whenever the phone offers it
+
+	wa, mc, err := connect(ctx, *storePath)
+	if err != nil {
+		return err
+	}
+	defer wa.Disconnect()
+
+	ua, err := sipgo.NewUA(sipgo.WithUserAgent("wa-sip"))
+	if err != nil {
+		return err
+	}
+	srv, err := sipgo.NewServer(ua)
+	if err != nil {
+		return err
+	}
+	g := &gateway{
+		log:   zerolog.Ctx(ctx),
+		wa:    wa,
+		mc:    mc,
+		auth:  diago.NewDigestServer(),
+		creds: diago.DigestAuth{Username: *user, Password: password, Realm: realm, Expire: 30 * time.Second},
+		busy:  make(chan struct{}, 1),
+	}
+	srv.OnRegister(g.onRegister)
+	g.dg = diago.NewDiago(ua,
+		diago.WithServer(srv),
+		diago.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))),
+		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: *ip, BindPort: *port}),
+		diago.WithMediaConfig(diago.MediaConfig{Codecs: offeredCodecs}),
+	)
+	mc.OnIncomingCall(func(call *meowcaller.Call) { go g.fromWhatsApp(ctx, call) })
+
+	g.log.Info().Str("sip", fmt.Sprintf("%s:%d", *ip, *port)).Str("user", *user).Msg("waiting for the phone to register and for calls")
+	return g.dg.Serve(ctx, g.fromPhone)
+}
+
+type gateway struct {
+	log   *zerolog.Logger
+	wa    *whatsmeow.Client
+	mc    *meowcaller.Client
+	dg    *diago.Diago
+	auth  *diago.DigestAuthServer
+	creds diago.DigestAuth
+	busy  chan struct{} // holds a token while a call is up
+
+	mu      sync.Mutex
+	contact *sip.Uri // where the phone said it can be reached
+	expires time.Time
+}
+
+// onRegister is the whole registrar: one account, one contact, kept in memory.
+func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
+	if res, err := g.auth.AuthorizeRequest(req, g.creds); err != nil || res.StatusCode != sip.StatusOK {
+		tx.Respond(res)
+		return
+	}
+	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
+	c := req.Contact()
+	if c == nil { // a query: nothing to store
+		tx.Respond(res)
+		return
+	}
+	secs := 3600
+	if v, ok := c.Params.Get("expires"); ok {
+		secs, _ = strconv.Atoi(v)
+	} else if h := req.GetHeader("Expires"); h != nil {
+		secs, _ = strconv.Atoi(h.Value())
+	}
+	// shortcut: registrations live in memory; capping them makes the phone
+	// re-register within 5 min of a restart. Persist them if that is too slow.
+	secs = min(secs, 300)
+	g.mu.Lock()
+	if secs <= 0 {
+		g.contact = nil
+		g.log.Info().Msg("phone unregistered")
+	} else {
+		addr := c.Address.Clone()
+		g.contact, g.expires = addr, time.Now().Add(time.Duration(secs)*time.Second)
+		g.log.Info().Str("contact", addr.String()).Int("expires_s", secs).Msg("phone registered")
+		res.AppendHeader(&sip.ContactHeader{Address: *addr, Params: param("expires", strconv.Itoa(secs))})
+	}
+	g.mu.Unlock()
+	tx.Respond(res)
+}
+
+func (g *gateway) phone() *sip.Uri {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.contact == nil || time.Now().After(g.expires) {
+		return nil
+	}
+	return g.contact.Clone()
+}
+
+// fromWhatsApp rings the phone for an incoming WhatsApp call and bridges it on answer.
+func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
+	l := g.log.With().Str("call", call.ID()).Str("dir", "in").Logger()
+	contact := g.phone()
+	if contact == nil {
+		l.Info().Msg("no phone registered, rejecting")
+		_ = call.Reject()
+		return
+	}
+	select {
+	case g.busy <- struct{}{}:
+		defer func() { <-g.busy }()
+	default:
+		l.Info().Msg("busy, rejecting")
+		_ = call.Reject()
+		return
+	}
+
+	callCtx, hangup := context.WithCancel(ctx)
+	defer hangup()
+	call.OnEnd(func(reason string) { l.Info().Str("reason", reason).Msg("whatsapp side ended"); hangup() })
+
+	number, name := g.callerID(ctx, call.Peer())
+	l = l.With().Str("from", number).Logger()
+	l.Info().Str("name", name).Msg("incoming call, ringing the phone")
+	ringCtx, stopRing := context.WithTimeout(callCtx, ringTimeout)
+	d, med, err := g.dg.Invite(ringCtx, *contact, diago.InviteOptions{Headers: []sip.Header{&sip.FromHeader{
+		DisplayName: name,
+		Address:     sip.Uri{User: number, Host: g.creds.Realm},
+		Params:      param("tag", sip.GenerateTagN(16)),
+	}}})
+	stopRing()
+	if err != nil {
+		l.Info().Err(err).Msg("phone did not answer, rejecting")
+		_ = call.Reject()
+		return
+	}
+	defer d.Close()
+	if err := call.Answer(); err != nil {
+		l.Error().Err(err).Msg("answer failed")
+		_ = d.Hangup(context.Background())
+		return
+	}
+	l.Info().Msg("answered on the phone, bridging")
+	g.bridge(callCtx, l, call, med)
+	select {
+	case <-callCtx.Done():
+		_ = d.Hangup(context.Background())
+	case <-d.Context().Done():
+		l.Info().Msg("phone hung up")
+		_ = call.Hangup()
+	}
+}
+
+// fromPhone places a WhatsApp call to the number the phone dialed.
+func (g *gateway) fromPhone(in *diago.DialogServerSession) {
+	if err := g.auth.AuthorizeDialog(in, g.creds); err != nil {
+		return // a 401 challenge was sent; the phone retries with credentials
+	}
+	l := g.log.With().Str("dir", "out").Logger()
+	number := strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, strings.TrimPrefix(in.ToUser(), "00"))
+	if number == "" {
+		_ = in.Respond(sip.StatusNotFound, "Dial a phone number", nil)
+		return
+	}
+	select {
+	case g.busy <- struct{}{}:
+		defer func() { <-g.busy }()
+	default:
+		_ = in.Respond(sip.StatusBusyHere, "Busy Here", nil)
+		return
+	}
+	l = l.With().Str("to", number).Logger()
+	_ = in.Trying()
+
+	ctx, hangup := context.WithCancel(in.Context())
+	defer hangup()
+	call, err := g.mc.Call(ctx, number)
+	if err != nil {
+		l.Info().Err(err).Msg("whatsapp call failed")
+		_ = in.Respond(sip.StatusTemporarilyUnavailable, "WhatsApp call failed", nil)
+		return
+	}
+	l = l.With().Str("call", call.ID()).Logger()
+	ready := make(chan struct{})
+	var once sync.Once
+	call.OnReady(func() { once.Do(func() { close(ready) }) })
+	call.OnEnd(func(reason string) { l.Info().Str("reason", reason).Msg("whatsapp side ended"); hangup() })
+	_ = in.Ringing()
+	l.Info().Msg("calling on whatsapp")
+
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		_ = call.Hangup() // phone gave up, or the peer declined
+		_ = in.Respond(sip.StatusBusyHere, "Not answered", nil)
+		return
+	}
+	med, err := in.Answer(diago.AnswerOptions{})
+	if err != nil {
+		l.Error().Err(err).Msg("answering the phone failed")
+		_ = call.Hangup()
+		return
+	}
+	l.Info().Msg("answered on whatsapp, bridging")
+	g.bridge(ctx, l, call, med)
+	<-ctx.Done() // in.Context ends on BYE from the phone; hangup() on WhatsApp's end
+	_ = call.Hangup()
+	_ = in.Hangup(context.Background())
+}
+
+// bridge moves audio both ways until ctx ends: WhatsApp's 60 ms frames are cut into
+// three 20 ms SIP packets, and SIP packets are regrouped into 60 ms frames.
+func (g *gateway) bridge(ctx context.Context, l zerolog.Logger, call *meowcaller.Call, med *diago.DialogMedia) {
+	codec := media.CodecAudioFromSession(med.MediaSession())
+	l.Info().Str("codec", codec.Name).Msg("sip audio")
+	enc, err := newSIPCodec(codec)
+	dec, _ := newSIPCodec(codec)
+	var w io.Writer
+	if err == nil {
+		w, err = med.AudioWriter()
+	}
+	if err != nil {
+		l.Error().Err(err).Msg("phone-bound audio unavailable")
+	} else {
+		// diago's writer blocks 20 ms per packet to pace RTP, so it must not run on
+		// meowcaller's delivery goroutine: frames are handed over a short queue and a
+		// writer goroutine sends steady 20 ms packets, silence when the queue is empty.
+		frames := make(chan []float32, 3) // ≤180 ms of latency
+		call.Receive(meowcaller.SinkFunc(func(frame []float32) {
+			select {
+			case frames <- append([]float32(nil), frame...):
+			default: // writer behind: drop rather than build latency
+			}
+		}))
+		go func() {
+			silence := make([]float32, meowcaller.FrameSamples)
+			for ctx.Err() == nil {
+				pcm := silence
+				select {
+				case f := <-frames:
+					pcm = f
+				default:
+				}
+				for i := 0; i+packetSamples <= len(pcm); i += packetSamples {
+					if _, err := w.Write(enc.encode(pcm[i : i+packetSamples])); err != nil {
+						return // media closed with the call
+					}
+				}
+			}
+		}()
+	}
+
+	r, err := med.AudioReader()
+	if err == nil && dec == nil {
+		err = fmt.Errorf("unsupported codec %s", codec.Name)
+	}
+	if err != nil {
+		l.Error().Err(err).Msg("whatsapp-bound audio unavailable")
+		return
+	}
+	q := newFrameQueue(0)
+	call.Play(q)
+	go func() {
+		var acc []float32
+		buf := make([]byte, media.RTPBufSize)
+		for ctx.Err() == nil {
+			n, err := r.Read(buf)
+			if err != nil {
+				return // media closed with the call
+			}
+			acc = append(acc, dec.decode(buf[:n])...)
+			for len(acc) >= meowcaller.FrameSamples {
+				q.WriteFrame(acc[:meowcaller.FrameSamples])
+				acc = acc[meowcaller.FrameSamples:]
+			}
+		}
+	}()
+}
+
+// callerID turns the caller's LID into a dialable number and a display name, best effort.
+func (g *gateway) callerID(ctx context.Context, peer types.JID) (number, name string) {
+	jid := peer.ToNonAD()
+	if jid.Server == types.HiddenUserServer {
+		if pn, err := g.wa.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+			jid = pn
+		}
+	}
+	number = jid.User
+	if c, err := g.wa.Store.Contacts.GetContact(ctx, jid); err == nil {
+		name = cmp.Or(c.FullName, c.PushName, c.BusinessName)
+	}
+	return number, cmp.Or(name, number)
+}
+
+func param(k, v string) sip.HeaderParams {
+	p := sip.NewParams()
+	p.Add(k, v)
+	return p
+}

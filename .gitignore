@@ -1,0 +1,4 @@
+/wa-sip
+*.db
+*.db-*
+state/
