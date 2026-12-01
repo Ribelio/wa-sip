@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -31,15 +32,24 @@ const (
 func runServe(ctx context.Context, args []string) error {
 	fs, storePath := newFlags("serve",
 		"Bridge WhatsApp 1:1 voice calls to one SIP phone. The phone registers with -user and\nthe password from $WA_SIP_PASSWORD. Incoming WhatsApp calls ring it; dialing a phone\nnumber (digits, country code first) from it places a WhatsApp call. One call at a time.",
-		"WA_SIP_PASSWORD=... wa-sip serve -store state/wa-sip.db -ip 10.0.0.2 -user goon")
-	ip := fs.String("ip", "", "address to bind SIP and RTP on, and to advertise to the phone (required)")
+		"WA_SIP_PASSWORD=... wa-sip serve -store state/wa-sip.db -user goon")
+	ip := fs.String("ip", "", "address to bind SIP and RTP on and advertise to the phone (default: the LAN address that routes to the internet)")
 	port := fs.Int("port", 5060, "SIP port (UDP)")
 	user := fs.String("user", "", "SIP username the phone registers with (required)")
 	rtpPorts := fs.String("rtp-ports", "10000-10019", "UDP port range for call audio")
 	fs.Parse(args)
 	password := os.Getenv("WA_SIP_PASSWORD")
-	if *ip == "" || *user == "" || password == "" {
-		return errors.New("serve needs -ip, -user and $WA_SIP_PASSWORD (see wa-sip serve -h)")
+	if *user == "" || password == "" {
+		return errors.New("serve needs -user and $WA_SIP_PASSWORD (see wa-sip serve -h)")
+	}
+	if *ip == "" {
+		// The source address of a route to the internet; UDP "dial" sends nothing.
+		c, err := net.Dial("udp4", "1.1.1.1:53")
+		if err != nil {
+			return fmt.Errorf("find the LAN address (pass -ip): %w", err)
+		}
+		*ip = c.LocalAddr().(*net.UDPAddr).IP.String()
+		c.Close()
 	}
 	lo, hi, ok := strings.Cut(*rtpPorts, "-")
 	media.RTPPortStart, _ = strconv.Atoi(lo)

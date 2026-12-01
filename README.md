@@ -12,7 +12,7 @@ Unofficial client: it can get the number restricted. Test on a spare number.
 
     CGO_ENABLED=0 go build -o wa-sip . && mkdir -p state
     ./wa-sip pair -store state/wa-sip.db
-    WA_SIP_PASSWORD=... ./wa-sip serve -store state/wa-sip.db -ip <LAN address> -user <name>
+    WA_SIP_PASSWORD=... ./wa-sip serve -store state/wa-sip.db -user <name>   # -ip defaults to the LAN address
 
 Register a SIP phone as `<name>@<host>` over UDP; enable G.722 in it (Linphone
 ships with it off) for wideband audio, G.711 µ-law is the fallback. Dial
