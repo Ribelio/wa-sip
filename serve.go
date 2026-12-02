@@ -134,8 +134,13 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 	// it re-registers; persist it if restarts start missing calls.
 	g.mu.Lock()
 	if secs <= 0 {
-		g.contact = nil
-		g.log.Info().Msg("phone unregistered")
+		// Only the device that holds the slot may clear it: the tablet signing out
+		// once wiped the phone's registration.
+		cleared := g.contact != nil && g.contact.HostPort() == c.Address.HostPort()
+		if cleared {
+			g.contact = nil
+		}
+		g.log.Info().Str("contact", c.Address.String()).Bool("cleared", cleared).Msg("phone unregistered")
 	} else {
 		addr := c.Address.Clone()
 		g.contact = addr

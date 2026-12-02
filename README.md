@@ -47,4 +47,4 @@ On goonzo: `mise x pitchfork -- pitchfork logs media-center/wa-sip --raw --since
 - `whatsapp side ended reason=...`: the WhatsApp peer or its network ended it; `phone hung up`: Linphone did.
 - `hanging up the phone failed`: Linphone never got the BYE and keeps the call open until its no-audio timeout, answering callbacks busy meanwhile.
 - `phone refused: auth`: wrong credentials; `stale nonce, re-challenged` is routine.
-- `phone registered ... expires_s=...`: each sign-in, with the phone's address.
+- `phone registered ... expires_s=...`: each sign-in, with the device address. One account rings one device: the last to sign in wins, so a tablet on the same account takes the calls. `phone unregistered ... cleared=false`: another device signed out, the phone keeps the slot.
