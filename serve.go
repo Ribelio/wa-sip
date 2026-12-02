@@ -18,6 +18,7 @@ import (
 	"github.com/emiago/diago/media"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
+	"github.com/icholy/digest"
 	whatsmeow "github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/types"
 	meowcaller "github.com/purpshell/meowcaller"
@@ -27,6 +28,7 @@ import (
 const (
 	realm       = "wa-sip"
 	ringTimeout = 45 * time.Second
+	phoneGap    = 2 * time.Second
 )
 
 func runServe(ctx context.Context, args []string) error {
@@ -110,7 +112,7 @@ type gateway struct {
 
 // onRegister is the whole registrar: one account, one contact, kept in memory.
 func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
-	if res, err := g.auth.AuthorizeRequest(req, g.creds); err != nil || res.StatusCode != sip.StatusOK {
+	if res, ok := g.authorize(req); !ok {
 		tx.Respond(res)
 		return
 	}
@@ -142,6 +144,31 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	g.mu.Unlock()
 	tx.Respond(res)
+}
+
+// authorize checks req's digest credentials. diago forgets a nonce after creds.Expire
+// and answers it with a bare 401, which Linphone reads as a wrong password and asks
+// the author again; a fresh challenge marked stale lets it re-sign silently.
+func (g *gateway) authorize(req *sip.Request) (*sip.Response, bool) {
+	res, err := g.auth.AuthorizeRequest(req, g.creds)
+	if errors.Is(err, diago.ErrDigestAuthNoChallenge) {
+		req.RemoveHeader("Authorization")
+		if res, err = g.auth.AuthorizeRequest(req, g.creds); err == nil {
+			w := res.GetHeader("WWW-Authenticate")
+			res.ReplaceHeader(sip.NewHeader("WWW-Authenticate", w.Value()+", stale=true"))
+			g.log.Debug().Str("method", req.Method.String()).Msg("stale nonce, re-challenged")
+		}
+	}
+	if err != nil {
+		e := g.log.Warn().Err(err).Str("method", req.Method.String()).Int("status", res.StatusCode)
+		if h := req.GetHeader("Authorization"); h != nil {
+			if c, perr := digest.ParseCredentials(h.Value()); perr == nil {
+				e = e.Str("user", c.Username).Str("realm", c.Realm).Str("uri", c.URI).Str("alg", c.Algorithm).Str("qop", c.QOP).Int("nc", c.Nc)
+			}
+		}
+		e.Msg("phone refused: auth")
+	}
+	return res, err == nil && res.StatusCode == sip.StatusOK
 }
 
 // phone is the last contact the phone registered, even past its expiry: a phone that
@@ -202,7 +229,9 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 	g.bridge(callCtx, l, call, med)
 	select {
 	case <-callCtx.Done():
-		_ = d.Hangup(context.Background())
+		if err := d.Hangup(context.Background()); err != nil {
+			l.Warn().Err(err).Msg("hanging up the phone failed; it may answer the next call busy")
+		}
 	case <-d.Context().Done():
 		l.Info().Msg("phone hung up")
 		_ = call.Hangup()
@@ -211,8 +240,9 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 
 // fromPhone places a WhatsApp call to the number the phone dialed.
 func (g *gateway) fromPhone(in *diago.DialogServerSession) {
-	if err := g.auth.AuthorizeDialog(in, g.creds); err != nil {
-		return // a 401 challenge was sent; the phone retries with credentials
+	if res, ok := g.authorize(in.InviteRequest); !ok {
+		_ = in.WriteResponse(res) // a 401 challenge: the phone retries with credentials
+		return
 	}
 	l := g.log.With().Str("dir", "out").Logger()
 	number := strings.Map(func(r rune) rune {
@@ -268,7 +298,9 @@ func (g *gateway) fromPhone(in *diago.DialogServerSession) {
 	g.bridge(ctx, l, call, med)
 	<-ctx.Done() // in.Context ends on BYE from the phone; hangup() on WhatsApp's end
 	_ = call.Hangup()
-	_ = in.Hangup(context.Background())
+	if err := in.Hangup(context.Background()); err != nil && in.Context().Err() == nil {
+		l.Warn().Err(err).Msg("hanging up the phone failed; it may answer the next call busy")
+	}
 }
 
 // bridge moves audio both ways until ctx ends: WhatsApp's 60 ms frames are cut into
@@ -326,8 +358,14 @@ func (g *gateway) bridge(ctx context.Context, l zerolog.Logger, call *meowcaller
 	go func() {
 		var acc []float32
 		buf := make([]byte, media.RTPBufSize)
+		last := time.Now()
 		for ctx.Err() == nil {
 			n, err := r.Read(buf)
+			// The phone sends a packet every 20 ms, so a gap means its network dropped.
+			if gap := time.Since(last); gap > phoneGap {
+				l.Warn().Dur("gap", gap).Bool("call_ended", err != nil).Msg("no audio from the phone")
+			}
+			last = time.Now()
 			if err != nil {
 				return // media closed with the call
 			}

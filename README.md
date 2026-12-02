@@ -36,3 +36,15 @@ four commits of [meowcaller#26](https://github.com/purpshell/meowcaller/pull/26)
 (unmerged). Without them, calls from a phone on mobile data go silent ~1 s in:
 the phone migrates to a relay the gateway never joined. Verified 2026-12-01:
 echo test passes on Wi-Fi and mobile data with the patch, fails without it.
+
+## Reading a failed call
+
+On goonzo: `mise x pitchfork -- pitchfork logs media-center/wa-sip --raw --since HH:MM | grep -E " (INF|WRN|ERR) |WARN"` (the `TRC` audio lines run to ~1,000 a minute). One call reads top to bottom:
+
+- `incoming call, ringing the phone`, then `answered on the phone, bridging` or `phone did not answer, rejecting` with the phone's SIP reply: `486 Busy here` means Linphone still had a call up; a timeout means the phone was unreachable.
+- `no phone registered`: the phone has not signed in since wa-sip started.
+- `no audio from the phone gap=...`: the phone's network dropped mid-call (Wi-Fi, tunnel).
+- `whatsapp side ended reason=...`: the WhatsApp peer or its network ended it; `phone hung up`: Linphone did.
+- `hanging up the phone failed`: Linphone never got the BYE and keeps the call open until its no-audio timeout, answering callbacks busy meanwhile.
+- `phone refused: auth`: wrong credentials; `stale nonce, re-challenged` is routine.
+- `phone registered ... expires_s=...`: each sign-in, with the phone's address.
