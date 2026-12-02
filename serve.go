@@ -160,7 +160,7 @@ func (g *gateway) authorize(req *sip.Request) (*sip.Response, bool) {
 		}
 	}
 	if err != nil {
-		e := g.log.Warn().Err(err).Str("method", req.Method.String()).Int("status", res.StatusCode)
+		e := g.log.Warn().Err(err).Str("from", req.Source()).Str("method", req.Method.String()).Int("status", res.StatusCode)
 		if h := req.GetHeader("Authorization"); h != nil {
 			if c, perr := digest.ParseCredentials(h.Value()); perr == nil {
 				e = e.Str("user", c.Username).Str("realm", c.Realm).Str("uri", c.URI).Str("alg", c.Algorithm).Str("qop", c.QOP).Int("nc", c.Nc)
