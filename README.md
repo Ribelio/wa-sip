@@ -42,7 +42,7 @@ echo test passes on Wi-Fi and mobile data with the patch, fails without it.
 On goonzo: `mise x pitchfork -- pitchfork logs media-center/wa-sip --raw --since HH:MM | grep -E " (INF|WRN|ERR) |WARN"` (the `TRC` audio lines run to ~1,000 a minute). One call reads top to bottom:
 
 - `incoming call, ringing the phone`, then `answered on the phone, bridging` or `phone did not answer, rejecting` with the phone's SIP reply: `486 Busy here` means Linphone still had a call up; a timeout means the phone was unreachable.
-- `no phone registered`: the phone has not signed in since wa-sip started.
+- `no phone registered`: no device has signed in, or the last one signed out. `phone restored from last run`: after a restart wa-sip rings the contact saved in `state/*.db.contact`.
 - `no audio from the phone gap=...`: the phone's network dropped mid-call (Wi-Fi, tunnel).
 - `whatsapp side ended reason=...`: the WhatsApp peer or its network ended it; `phone hung up`: Linphone did.
 - `hanging up the phone failed`: Linphone never got the BYE and keeps the call open until its no-audio timeout, answering callbacks busy meanwhile.

@@ -83,6 +83,16 @@ func runServe(ctx context.Context, args []string) error {
 		auth:  diago.NewDigestServer(),
 		creds: diago.DigestAuth{Username: *user, Password: password, Realm: realm, Expire: 30 * time.Second},
 		busy:  make(chan struct{}, 1),
+		saved: *storePath + ".contact",
+	}
+	// The last contact survives a restart: Linphone believes it is signed in for its
+	// whole expiry and would not re-register until then.
+	if b, err := os.ReadFile(g.saved); err == nil {
+		var u sip.Uri
+		if sip.ParseUri(strings.TrimSpace(string(b)), &u) == nil {
+			g.contact = &u
+			g.log.Info().Str("contact", u.String()).Msg("phone restored from last run")
+		}
 	}
 	srv.OnRegister(g.onRegister)
 	g.dg = diago.NewDiago(ua,
@@ -108,6 +118,7 @@ type gateway struct {
 
 	mu      sync.Mutex
 	contact *sip.Uri // where the phone said it can be reached
+	saved   string   // file keeping contact across restarts
 }
 
 // onRegister is the whole registrar: one account, one contact, kept in memory.
@@ -130,8 +141,6 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	// The phone's own expiry is kept: capping it at 5 min made the gateway forget a
 	// dozing Android Linphone between refreshes and reject calls.
-	// shortcut: the registration lives in memory, so a restart forgets the phone until
-	// it re-registers; persist it if restarts start missing calls.
 	g.mu.Lock()
 	if secs <= 0 {
 		// Only the device that holds the slot may clear it: the tablet signing out
@@ -139,11 +148,15 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 		cleared := g.contact != nil && g.contact.HostPort() == c.Address.HostPort()
 		if cleared {
 			g.contact = nil
+			os.Remove(g.saved)
 		}
 		g.log.Info().Str("contact", c.Address.String()).Bool("cleared", cleared).Msg("phone unregistered")
 	} else {
 		addr := c.Address.Clone()
 		g.contact = addr
+		if err := os.WriteFile(g.saved, []byte(addr.String()), 0o600); err != nil {
+			g.log.Warn().Err(err).Msg("saving the phone contact failed")
+		}
 		g.log.Info().Str("contact", addr.String()).Int("expires_s", secs).Msg("phone registered")
 		res.AppendHeader(&sip.ContactHeader{Address: *addr, Params: param("expires", strconv.Itoa(secs))})
 	}
