@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -168,6 +169,7 @@ func openClient(ctx context.Context, storePath string) (*whatsmeow.Client, error
 	// Read at pairing time: the linked-device list shows "Google Chrome (Mac OS)".
 	store.DeviceProps.Os = proto.String("Mac OS")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
+	refreshWAVersion(ctx)
 
 	level := zerolog.InfoLevel
 	if verbose {
@@ -201,8 +203,14 @@ func connect(ctx context.Context, storePath string) (*whatsmeow.Client, *meowcal
 	// caller ID works for contacts the device has never synced; registered before
 	// meowcaller so the mapping is there when it hands us the call.
 	wa.AddEventHandler(func(evt any) {
-		if o, ok := evt.(*events.CallOffer); ok {
+		switch o := evt.(type) {
+		case *events.CallOffer:
 			wa.StoreLIDPNMapping(ctx, o.CallCreator.ToNonAD(), o.CallCreatorAlt.ToNonAD())
+		case *events.ClientOutdated:
+			// whatsmeow stops reconnecting after a 405; WhatsApp Web bumps its revision often.
+			if reconnecting.CompareAndSwap(false, true) {
+				go func() { defer reconnecting.Store(false); reconnectOutdated(ctx, wa) }()
+			}
 		}
 	})
 	mc := meowcaller.NewClient(wa, meowcaller.WithLogger(*zerolog.Ctx(ctx)))
@@ -220,6 +228,43 @@ func connect(ctx context.Context, storePath string) (*whatsmeow.Client, *meowcal
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("send presence failed; calls may not arrive")
 	}
 	return wa, mc, nil
+}
+
+// refreshWAVersion sends WhatsApp Web's current revision instead of the one
+// compiled into whatsmeow, which the server rejects with 405 once it ages out.
+func refreshWAVersion(ctx context.Context) bool {
+	v, err := whatsmeow.GetLatestVersion(ctx, nil)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("fetching the WhatsApp Web version failed; using the built-in one")
+		return false
+	}
+	store.SetWAVersion(*v)
+	zerolog.Ctx(ctx).Info().Str("version", v.String()).Msg("whatsapp web version")
+	return true
+}
+
+// reconnecting keeps a failed retry's own 405 from starting a second loop.
+var reconnecting atomic.Bool
+
+func reconnectOutdated(ctx context.Context, wa *whatsmeow.Client) {
+	l := zerolog.Ctx(ctx)
+	l.Error().Msg("whatsapp says the client is outdated; refreshing the version and reconnecting")
+	for delay := time.Minute; ctx.Err() == nil; delay = min(2*delay, time.Hour) {
+		if refreshWAVersion(ctx) {
+			wa.Disconnect()
+			if err := wa.Connect(); err == nil && waitUntilReady(ctx, wa, time.Minute) == nil {
+				if err := wa.SendPresence(ctx, types.PresenceAvailable); err != nil {
+					l.Warn().Err(err).Msg("send presence failed; calls may not arrive")
+				}
+				l.Info().Msg("reconnected to whatsapp")
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
+	}
 }
 
 // waitUntilReady waits for events.Connected, which survives the expected disconnect
