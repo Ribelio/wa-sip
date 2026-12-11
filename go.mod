@@ -63,4 +63,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/purpshell/meowcaller => ../meowcaller
+replace github.com/purpshell/meowcaller => github.com/Ribelio/meowcaller v0.0.0-20261207215938-c287c1080f3a
