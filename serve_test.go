@@ -21,3 +21,19 @@ func TestAuthorizeStaleNonce(t *testing.T) {
 		t.Fatalf("got ok=%v %d %v", ok, res.StatusCode, w)
 	}
 }
+
+// A caller name with quotes or line breaks must still give a From header a SIP parser
+// reads back as the caller's number (Linphone answered 400).
+func TestQuotedNameKeepsFromHeaderParseable(t *testing.T) {
+	for _, name := range []string{`a "b"`, `c "d" e`, `back\slash`, "Evil\r\nVia: x", "plain"} {
+		h := &sip.FromHeader{DisplayName: quotedName(name), Address: sip.Uri{User: "+15555550123", Host: realm}}
+		var u sip.Uri
+		params := sip.NewParams()
+		display, err := sip.ParseAddressValue(h.Value(), &u, &params)
+		want := strings.NewReplacer("\r", "", "\n", "").Replace(name)
+		got := strings.NewReplacer(`\\`, `\`, `\"`, `"`).Replace(display)
+		if err != nil || u.User != "+15555550123" || got != want {
+			t.Fatalf("%q: header %q parsed to display=%q user=%q err=%v", name, h.Value(), display, u.User, err)
+		}
+	}
+}

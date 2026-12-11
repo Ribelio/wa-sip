@@ -227,7 +227,7 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 	l.Info().Str("name", name).Msg("incoming call, ringing the phone")
 	ringCtx, stopRing := context.WithTimeout(callCtx, ringTimeout)
 	d, med, err := g.dg.Invite(ringCtx, *contact, diago.InviteOptions{Headers: []sip.Header{&sip.FromHeader{
-		DisplayName: name,
+		DisplayName: quotedName(name),
 		Address:     sip.Uri{User: number, Host: g.creds.Realm},
 		Params:      param("tag", sip.GenerateTagN(16)),
 	}}})
@@ -412,6 +412,19 @@ func (g *gateway) callerID(ctx context.Context, peer types.JID) (number, name st
 		name = cmp.Or(c.FullName, c.PushName, c.BusinessName)
 	}
 	return number, name // empty name lets the phone show its own contact name
+}
+
+// quotedName makes a WhatsApp name safe inside the From header's quoted-string:
+// sipgo writes DisplayName between quotes as is, so a " in the name ended the string
+// early and Linphone answered 400. The name is remote-controlled, so
+// control characters are dropped rather than escaped (CR/LF would end the header).
+func quotedName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s))
 }
 
 func param(k, v string) sip.HeaderParams {
