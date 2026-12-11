@@ -292,15 +292,17 @@ func (g *gateway) fromPhone(in *diago.DialogServerSession) {
 		return
 	}
 	l = l.With().Str("call", call.ID()).Logger()
-	ready := make(chan struct{})
-	var once sync.Once
-	call.OnReady(func() { once.Do(func() { close(ready) }) })
+	// Answer the phone on the peer's accept, not on its first audio: an accepted call
+	// whose audio is late or lost must not leave the phone in ringback.
+	// OnPeerAccept fires once.
+	accepted := make(chan struct{})
+	call.OnPeerAccept(func() { close(accepted) })
 	call.OnEnd(func(reason string) { l.Info().Str("reason", reason).Msg("whatsapp side ended"); hangup() })
 	_ = in.Ringing()
 	l.Info().Msg("calling on whatsapp")
 
 	select {
-	case <-ready:
+	case <-accepted:
 	case <-ctx.Done():
 		_ = call.Hangup() // phone gave up, or the peer declined
 		_ = in.Respond(sip.StatusBusyHere, "Not answered", nil)
