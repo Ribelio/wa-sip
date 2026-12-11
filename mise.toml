@@ -1,7 +1,8 @@
 #:schema https://mise.jdx.dev/schema/mise.json
 
 # wa-sip: one static Go binary. `mise run check` is the gate; `mise run calls`
-# reads the deployed daemon's log on goonzo (read-only).
+# reads the deployed daemon's log on goonzo (read-only). `release` publishes a
+# pinned build; `deploy` puts one live on goonzo (restarts the daemon).
 
 [tools]
 go = "1.27.5"
@@ -21,6 +22,46 @@ run = "go test ./..."
 [tasks.check]
 description = "The gate: gofmt, go vet, go test (hk check)"
 run = "hk check --all"
+
+[tasks.release]
+description = "Gate, build and publish a GitHub release (static linux/x86_64) from a clean, pushed tree"
+usage = '''
+arg "<version>" help="semver without the v, e.g. 0.2.0"
+'''
+env = { GOWORK = "off", CGO_ENABLED = "0", GOOS = "linux", GOARCH = "amd64" }
+run = '''
+set -euo pipefail
+v=$usage_version
+[[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release: '$v' is not X.Y.Z" >&2; exit 2; }
+[ -z "$(git status --porcelain)" ] || { echo "release: commit or stash first; the release is built from HEAD" >&2; exit 1; }
+git fetch -q origin
+[ -n "$(git branch -r --contains HEAD)" ] || { echo "release: push HEAD first" >&2; exit 1; }
+grep -q '=> ../' go.mod && { echo "release: go.mod replaces a module with a local path; pin the fork instead" >&2; exit 1; }
+hk check --all
+rm -rf dist && mkdir dist
+go build -trimpath -ldflags "-s -w" -o dist/wa-sip .
+tar -C dist -czf dist/wa-sip-linux-x86_64.tar.gz wa-sip
+git tag -a "v$v" -m "v$v"
+git push -q origin "v$v"
+gh release create "v$v" dist/wa-sip-linux-x86_64.tar.gz --title "v$v" --generate-notes
+'''
+
+[tasks.deploy]
+description = "Install release VERSION on goonzo, pin it in goonzo's mise.toml and restart goonzo/wa-sip (live calls drop)"
+usage = '''
+arg "<version>" help="a published release, without the v" {
+  choices run="gh release list -R Ribelio/wa-sip --json tagName -q '.[].tagName' | sed 's/^v//'"
+}
+'''
+run = '''
+set -euo pipefail
+v=$usage_version
+# The private release reaches goonzo through mise's GitHub relay; goonzo holds no token.
+mise ssh goonzo --github-relay-read-only --github-relay-repo Ribelio/wa-sip --github-relay-max-duration 10m -- \
+  env MISE_USE_VERSIONS_HOST=false sh -c "cd ~/src/goonzo && mise use github:Ribelio/wa-sip@$v"
+ssh goonzo "cd ~/src/goonzo && git commit -q -m 'wa-sip $v (deployed from ~/Villa/wa-sip)' -- mise.toml && ~/.local/bin/mise daemons restart wa-sip"
+ssh goonzo "~/.local/bin/mise x pitchfork -- pitchfork logs goonzo/wa-sip --raw -n 5"
+'''
 
 [tasks.calls]
 description = "Read recent call lines (INF, WRN, ERR, WARN) from the wa-sip daemon on goonzo, read-only"

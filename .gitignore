@@ -3,3 +3,6 @@
 *.db-*
 state/
 .kata.local.toml
+/dist
+go.work
+go.work.sum

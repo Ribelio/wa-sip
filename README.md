@@ -23,6 +23,15 @@ Open UDP 5060 and the `-rtp-ports` range on the host firewall.
 
 `mise run check` is the gate (gofmt, go vet, go test; the same checks `hk` runs before a commit). `mise run test` runs only the tests.
 
+## Release and deploy
+
+goonzo runs a pinned release, never a checkout. From a clean, pushed tree:
+
+    mise run release 0.2.0   # gate, static build, tag v0.2.0, GitHub release
+    mise run deploy 0.2.0    # install on goonzo, pin it, restart goonzo/wa-sip
+
+`deploy` drops any live call and rings nothing for a few seconds; pick a quiet moment. The repo is private: goonzo fetches the release through `mise ssh`'s GitHub relay and keeps no token. The daemon itself is declared in goonzo's `~/src/goonzo/mise.toml`, its state in `~/src/goonzo/state/wa-sip/` (backed up with that checkout).
+
 ## Stage 1: echo test
 
     mise run build && mkdir -p state
