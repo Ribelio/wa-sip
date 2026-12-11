@@ -72,5 +72,8 @@ flag "--trace" help="keep the TRC audio lines too, about 1,000 a minute"
 run = '''
 pattern=" (INF|WRN|ERR) |WARN"
 [ -n "${usage_trace:-}" ] && pattern=" (TRC|INF|WRN|ERR) |WARN"
-ssh goonzo "$(printf '%s logs goonzo/wa-sip --raw --since %q | grep -E %q' '~/.local/bin/mise x pitchfork -- pitchfork' "$usage_since" "$pattern")"
+# shortcut: the daemon was media-center/wa-sip until 2026-12-11 14:00 and its log stays under that id; drop it once that history no longer matters.
+for id in media-center/wa-sip goonzo/wa-sip; do
+  ssh goonzo "$(printf '%s logs %s --raw --since %q | grep -E %q' '~/.local/bin/mise x pitchfork -- pitchfork' "$id" "$usage_since" "$pattern")" || true
+done
 '''
