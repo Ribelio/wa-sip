@@ -44,11 +44,22 @@ directions with G.722.
 
 ## meowcaller patch
 
-`go.mod` replaces meowcaller with `../meowcaller`: upstream `c48c3e2` plus the
-four commits of [meowcaller#26](https://github.com/purpshell/meowcaller/pull/26)
-(unmerged). Without them, calls from a phone on mobile data go silent ~1 s in:
-the phone migrates to a relay the gateway never joined. Verified 2026-12-01:
-echo test passes on Wi-Fi and mobile data with the patch, fails without it.
+`go.mod` replaces meowcaller with the `wasip-relay` branch of the fork
+[Ribelio/meowcaller](https://github.com/Ribelio/meowcaller) (`~/Villa/meowcaller`):
+upstream `main` plus the fixes upstream has not merged, each commit naming its
+upstream PR. The one that matters most is
+[meowcaller#26](https://github.com/purpshell/meowcaller/pull/26): without it,
+calls from a phone on mobile data go silent ~1 s in, because the phone migrates
+to a relay the gateway never joined (echo test 2026-12-01: passes with it on
+Wi-Fi and mobile data, fails without it). Drop a patch once upstream merges an
+equivalent; the fork goes when none is left.
+
+To build against a local fork checkout, make a `go.work` (gitignored; `release`
+ignores it):
+
+    go work init . && go work edit -replace github.com/purpshell/meowcaller=../meowcaller
+
+To pin a pushed fork commit: `GOWORK=off go mod edit -replace github.com/purpshell/meowcaller=github.com/Ribelio/meowcaller@SHA && GOWORK=off go mod tidy`.
 
 ## Reading a failed call
 
