@@ -1,0 +1,44 @@
+amends "package://github.com/jdx/hk/releases/download/v2.2.0/hk@2.2.0#/Config.pkl"
+
+// Every step reports, so one run shows every failure rather than the first.
+fail_fast = false
+
+local gofmt = new Step {
+  glob = List("*.go")
+  check = "sh -c 'out=$(gofmt -l {{files}}); [ -z \"$out\" ] || { echo \"gofmt needed:\"; echo \"$out\"; exit 1; }'"
+  fix = "gofmt -w {{files}}"
+}
+
+local vet = new Step {
+  glob = List("*.go", "go.mod", "go.sum")
+  check = "go vet ./..."
+}
+
+local tests = new Step {
+  glob = List("*.go", "go.mod", "go.sum")
+  check = "go test ./..."
+}
+
+// pre-commit stays fast: format and vet. The gate adds the tests.
+local fast = new Mapping<String, Step> {
+  ["gofmt"] = gofmt
+  ["vet"] = vet
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    steps = fast
+  }
+  ["check"] {
+    steps {
+      ["gofmt"] = gofmt
+      ["vet"] = vet
+      ["tests"] = tests
+    }
+  }
+  ["fix"] {
+    fix = true
+    steps = fast
+  }
+}

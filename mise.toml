@@ -1,0 +1,35 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+
+# wa-sip: one static Go binary. `mise run check` is the gate; `mise run calls`
+# reads the deployed daemon's log on goonzo (read-only).
+
+[tools]
+go = "1.27.5"
+
+[hooks]
+postinstall = ["hk install --mise"]
+
+[tasks.build]
+description = "Build the static wa-sip binary (CGO off) into ./wa-sip"
+env = { CGO_ENABLED = "0" }
+run = "go build -o wa-sip ."
+
+[tasks.test]
+description = "Run the Go tests"
+run = "go test ./..."
+
+[tasks.check]
+description = "The gate: gofmt, go vet, go test (hk check)"
+run = "hk check --all"
+
+[tasks.calls]
+description = "Read recent call lines (INF, WRN, ERR, WARN) from the wa-sip daemon on goonzo, read-only"
+usage = '''
+flag "--since <since>" required=#true help="start of the window: HH:MM today, a date and time, or a span like 30min"
+flag "--trace" help="keep the TRC audio lines too, about 1,000 a minute"
+'''
+run = '''
+pattern=" (INF|WRN|ERR) |WARN"
+[ -n "${usage_trace:-}" ] && pattern=" (TRC|INF|WRN|ERR) |WARN"
+ssh goonzo "$(printf '%s logs goonzo/wa-sip --raw --since %q | grep -E %q' '~/.local/bin/mise x pitchfork -- pitchfork' "$usage_since" "$pattern")"
+'''

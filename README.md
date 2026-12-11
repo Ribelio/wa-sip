@@ -12,7 +12,7 @@ comes from daily use, so the risk is accepted (the author, 2026-12-11).
 
 ## Use
 
-    CGO_ENABLED=0 go build -o wa-sip . && mkdir -p state
+    mise run build && mkdir -p state
     ./wa-sip pair -store state/wa-sip.db
     WA_SIP_PASSWORD=... ./wa-sip serve -store state/wa-sip.db -user <name>   # -ip defaults to the LAN address
 
@@ -21,9 +21,11 @@ ships with it off) for wideband audio, G.711 µ-law is the fallback. Dial
 numbers with the country code. `wa-sip <command> -h` documents every flag.
 Open UDP 5060 and the `-rtp-ports` range on the host firewall.
 
+`mise run check` is the gate (gofmt, go vet, go test; the same checks `hk` runs before a commit). `mise run test` runs only the tests.
+
 ## Stage 1: echo test
 
-    CGO_ENABLED=0 go build -o wa-sip . && mkdir -p state
+    mise run build && mkdir -p state
     ./wa-sip pair -store state/wa-sip.db   # scan the QR from the spare phone
     ./wa-sip echo -store state/wa-sip.db   # call the spare number from another phone
 
@@ -41,7 +43,7 @@ echo test passes on Wi-Fi and mobile data with the patch, fails without it.
 
 ## Reading a failed call
 
-On goonzo: `mise x pitchfork -- pitchfork logs goonzo/wa-sip --raw --since HH:MM | grep -E " (INF|WRN|ERR) |WARN"` (the `TRC` audio lines run to ~1,000 a minute). One call reads top to bottom:
+`mise run calls --since HH:MM` reads goonzo's daemon log over ssh and keeps the `INF`, `WRN`, `ERR` and `WARN` lines (`--since` also takes a date and time or a span like `30min`; `--trace` adds the `TRC` audio lines, ~1,000 a minute). One call reads top to bottom:
 
 - `incoming call, ringing the phone`, then `answered on the phone, bridging` or `phone did not answer, rejecting` with the phone's SIP reply: `486 Busy here` means Linphone still had a call up; a timeout means the phone was unreachable.
 - `no phone registered`: no device has signed in, or the last one signed out. `phone restored from last run`: after a restart wa-sip rings the contact saved in `state/*.db.contact`.
