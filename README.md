@@ -6,7 +6,9 @@ Bridges one WhatsApp account's 1:1 voice calls to SIP, so a softphone
 [meowcaller](https://github.com/purpshell/meowcaller) on the WhatsApp side,
 [diago](https://github.com/emiago/diago) on the SIP side (stage 2).
 
-Unofficial client: it can get the number restricted. Test on a spare number.
+Unofficial client: it can get the number restricted. It runs on the author's main
+number on purpose: the spare passed the stage 1 test, and the useful data only
+comes from daily use, so the risk is accepted (the author, 2026-12-11).
 
 ## Use
 
