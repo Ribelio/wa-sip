@@ -57,8 +57,9 @@ run = '''
 set -euo pipefail
 v=$usage_version
 # The private release reaches goonzo through mise's GitHub relay; goonzo holds no token.
-# MISE_LOCKFILE=false: goonzo's global lockfile = true makes `mise use` resolve
-# every platform, and the relay refuses the macOS lookups (403; v0.2.1, 2026-12-14).
+# MISE_LOCKFILE=false: with the lockfile on, `mise use` re-resolves every tool in
+# goonzo's mise.toml for every platform, and the relay, which lends only this repo,
+# refuses those lookups (403; jdx/mise#16812).
 mise ssh goonzo --github-relay-read-only --github-relay-repo Ribelio/wa-sip --github-relay-max-duration 10m -- \
   env MISE_USE_VERSIONS_HOST=false MISE_LOCKFILE=false sh -c "cd ~/src/goonzo && mise use github:Ribelio/wa-sip@$v"
 ssh goonzo "cd ~/src/goonzo && git commit -q -m 'wa-sip $v (deployed from ~/Villa/wa-sip)' -- mise.toml && ~/.local/bin/mise daemons restart wa-sip"
