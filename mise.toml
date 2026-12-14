@@ -3,8 +3,14 @@
 # wa-sip: one static Go binary. `mise run check` is the gate; `release` tags a
 # version and the release workflow builds, publishes and signs it.
 
-[tools]
-go = "1.27.5"
+# Go's version comes from go.mod (go.work while building against a local
+# meowcaller): one line to bump, and CI's mise-action reads the same file.
+[settings]
+idiomatic_version_file_enable_tools = ["go"]
+
+# The Go mise installed is the one that runs; never a toolchain Go downloads itself.
+[env]
+GOTOOLCHAIN = "local"
 
 [hooks]
 postinstall = ["hk install --mise"]
