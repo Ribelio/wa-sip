@@ -23,7 +23,7 @@ func TestAuthorizeStaleNonce(t *testing.T) {
 }
 
 // A caller name with quotes or line breaks must still give a From header a SIP parser
-// reads back as the caller's number (Linphone answered 400).
+// reads back as the caller's number (Linphone answered 400 to a bare quote).
 func TestQuotedNameKeepsFromHeaderParseable(t *testing.T) {
 	for _, name := range []string{`a "b"`, `c "d" e`, `back\slash`, "Evil\r\nVia: x", "plain"} {
 		h := &sip.FromHeader{DisplayName: quotedName(name), Address: sip.Uri{User: "+15555550123", Host: realm}}

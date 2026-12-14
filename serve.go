@@ -177,7 +177,7 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 
 // authorize checks req's digest credentials. diago forgets a nonce after creds.Expire
 // and answers it with a bare 401, which Linphone reads as a wrong password and asks
-// the author again; a fresh challenge marked stale lets it re-sign silently.
+// the user again; a fresh challenge marked stale lets it re-sign silently.
 func (g *gateway) authorize(req *sip.Request) (*sip.Response, bool) {
 	res, err := g.auth.AuthorizeRequest(req, g.creds)
 	if errors.Is(err, diago.ErrDigestAuthNoChallenge) {
