@@ -82,8 +82,9 @@ To pin a pushed fork commit: `GOWORK=off go mod edit -replace github.com/purpshe
 
 ## Reading a failed call
 
-`serve` logs one line per event at `INF`, `WRN` and `ERR` (`TRC` adds the audio
-lines, ~1,000 a minute). One call reads top to bottom:
+`serve` logs one line per event at `INF`, `WRN` and `ERR`, plus `DBG` detail;
+`serve -v` adds the per-packet audio trace (`TRC`, ~16,000 lines a minute in a
+call). One call reads top to bottom:
 
 - `incoming call, ringing the phone`, then `answered on the phone, bridging` or `phone did not answer, rejecting` with the phone's SIP reply: `486 Busy here` means the phone still had a call up; a timeout means it was unreachable.
 - `no phone registered`: no device has signed in, or the last one signed out. `phone restored from last run`: after a restart wa-sip rings the contact saved in `<store>.contact`.

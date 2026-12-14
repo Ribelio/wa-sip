@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -19,6 +20,25 @@ func TestAuthorizeStaleNonce(t *testing.T) {
 	w := res.GetHeader("WWW-Authenticate")
 	if ok || res.StatusCode != 401 || w == nil || !strings.Contains(w.Value(), "stale=true") {
 		t.Fatalf("got ok=%v %d %v", ok, res.StatusCode, w)
+	}
+}
+
+// Without -v the per-packet audio trace stays out of the log; -v brings it back.
+func TestSetLogLevelGatesTrace(t *testing.T) {
+	defer zerolog.SetGlobalLevel(zerolog.GlobalLevel())
+	var buf bytes.Buffer
+	log := zerolog.New(&buf)
+	setLogLevel(false)
+	log.Trace().Msg("frame")
+	log.Debug().Msg("detail")
+	if strings.Contains(buf.String(), "frame") || !strings.Contains(buf.String(), "detail") {
+		t.Fatalf("without -v: want debug and no trace, got %q", buf.String())
+	}
+	buf.Reset()
+	setLogLevel(true)
+	log.Trace().Msg("frame")
+	if !strings.Contains(buf.String(), "frame") {
+		t.Fatalf("with -v: want trace, got %q", buf.String())
 	}
 }
 

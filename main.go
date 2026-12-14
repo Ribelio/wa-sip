@@ -87,8 +87,19 @@ func storeFlags(name, about, example string) (*flag.FlagSet, *string) {
 
 func newFlags(name, about, example string) (*flag.FlagSet, *string) {
 	fs, storePath := storeFlags(name, about, example)
-	fs.BoolVar(&verbose, "v", false, "log WhatsApp protocol debug output")
+	fs.BoolVar(&verbose, "v", false, "log WhatsApp protocol debug output and the per-packet audio trace (TRC, ~16,000 lines a minute in a call)")
 	return fs, storePath
+}
+
+// setLogLevel keeps the per-packet audio trace (TRC, from meowcaller and the
+// bridge) out of the log unless -v: one call wrote ~16,000 TRC lines a minute
+// into a journal goonzo shares with every other service.
+func setLogLevel(verbose bool) {
+	if verbose {
+		zerolog.SetGlobalLevel(zerolog.TraceLevel)
+		return
+	}
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
 }
 
 func runPair(ctx context.Context, args []string) error {
@@ -179,6 +190,7 @@ func openClient(ctx context.Context, storePath string) (*whatsmeow.Client, error
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
 	refreshWAVersion(ctx)
 
+	setLogLevel(verbose)
 	level := zerolog.InfoLevel
 	if verbose {
 		level = zerolog.DebugLevel
