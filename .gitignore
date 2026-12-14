@@ -3,6 +3,7 @@
 *.db-*
 state/
 .kata.local.toml
+mise.local.toml
 /dist
 go.work
 go.work.sum

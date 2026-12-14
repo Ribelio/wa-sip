@@ -1,8 +1,7 @@
 #:schema https://mise.jdx.dev/schema/mise.json
 
-# wa-sip: one static Go binary. `mise run check` is the gate; `mise run calls`
-# reads the deployed daemon's log on goonzo (read-only). `release` publishes a
-# pinned build; `deploy` puts one live on goonzo (restarts the daemon).
+# wa-sip: one static Go binary. `mise run check` is the gate; `release` tags a
+# version and the release workflow builds, publishes and signs it.
 
 [tools]
 go = "1.27.5"
@@ -24,11 +23,11 @@ description = "The gate: gofmt, go vet, go test (hk check)"
 run = "hk check --all"
 
 [tasks.release]
-description = "Gate, build and publish a GitHub release (static linux x86_64 and aarch64) from a clean, pushed tree"
+description = "Gate and tag vX.Y.Z from a clean, pushed tree; the release workflow builds, publishes and signs it"
 usage = '''
 arg "<version>" help="semver without the v, e.g. 0.2.0"
 '''
-env = { GOWORK = "off", CGO_ENABLED = "0", GOOS = "linux" }
+env = { GOWORK = "off" }
 run = '''
 set -euo pipefail
 v=$usage_version
@@ -38,49 +37,7 @@ git fetch -q origin
 [ -n "$(git branch -r --contains HEAD)" ] || { echo "release: push HEAD first" >&2; exit 1; }
 grep -q '=> ../' go.mod && { echo "release: go.mod replaces a module with a local path; pin the fork instead" >&2; exit 1; }
 hk check --all
-rm -rf dist && mkdir dist
-# aarch64 for Raspberry Pis; asset names carry the arch mise's github backend matches.
-for arch in amd64:x86_64 arm64:aarch64; do
-  mkdir "dist/${arch#*:}"
-  GOARCH=${arch%:*} go build -trimpath -ldflags "-s -w" -o "dist/${arch#*:}/wa-sip" .
-  tar -C "dist/${arch#*:}" -czf "dist/wa-sip-linux-${arch#*:}.tar.gz" wa-sip
-done
 git tag -a "v$v" -m "v$v"
 git push -q origin "v$v"
-gh release create "v$v" dist/wa-sip-linux-*.tar.gz --title "v$v" --generate-notes
-'''
-
-[tasks.deploy]
-description = "Install release VERSION on goonzo, pin it in goonzo's mise.toml and restart goonzo/wa-sip (live calls drop)"
-usage = '''
-arg "<version>" help="a published release, without the v" {
-  choices run="gh release list -R Ribelio/wa-sip --json tagName -q '.[].tagName' | sed 's/^v//'"
-}
-'''
-run = '''
-set -euo pipefail
-v=$usage_version
-# The private release reaches goonzo through mise's GitHub relay; goonzo holds no token.
-# MISE_LOCKFILE=false: with the lockfile on, `mise use` re-resolves every tool in
-# goonzo's mise.toml for every platform, and the relay, which lends only this repo,
-# refuses those lookups (403; jdx/mise#16812).
-mise ssh goonzo --github-relay-read-only --github-relay-repo Ribelio/wa-sip --github-relay-max-duration 10m -- \
-  env MISE_USE_VERSIONS_HOST=false MISE_LOCKFILE=false sh -c "cd ~/src/goonzo && mise use github:Ribelio/wa-sip@$v"
-ssh goonzo "cd ~/src/goonzo && git commit -q -m 'wa-sip $v (deployed from ~/Villa/wa-sip)' -- mise.toml && ~/.local/bin/mise daemons restart wa-sip"
-ssh goonzo "~/.local/bin/mise x pitchfork -- pitchfork logs goonzo/wa-sip --raw -n 5"
-'''
-
-[tasks.calls]
-description = "Read recent call lines (INF, WRN, ERR, WARN) from the wa-sip daemon on goonzo, read-only"
-usage = '''
-flag "--since <since>" required=#true help="start of the window: HH:MM today, a date and time, or a span like 30min"
-flag "--trace" help="keep the TRC audio lines too, about 1,000 a minute"
-'''
-run = '''
-pattern=" (INF|WRN|ERR) |WARN"
-[ -n "${usage_trace:-}" ] && pattern=" (TRC|INF|WRN|ERR) |WARN"
-# shortcut: the daemon was media-center/wa-sip until 2026-12-11 14:00 and its log stays under that id; drop it once that history no longer matters.
-for id in media-center/wa-sip goonzo/wa-sip; do
-  ssh goonzo "$(printf '%s logs %s --raw --since %q | grep -E %q' '~/.local/bin/mise x pitchfork -- pitchfork' "$id" "$usage_since" "$pattern")" || true
-done
+echo "release: v$v pushed; follow it with: gh run watch -R Ribelio/wa-sip \$(gh run list -R Ribelio/wa-sip -w release -L1 --json databaseId -q '.[0].databaseId')"
 '''
