@@ -24,11 +24,11 @@ description = "The gate: gofmt, go vet, go test (hk check)"
 run = "hk check --all"
 
 [tasks.release]
-description = "Gate, build and publish a GitHub release (static linux/x86_64) from a clean, pushed tree"
+description = "Gate, build and publish a GitHub release (static linux x86_64 and aarch64) from a clean, pushed tree"
 usage = '''
 arg "<version>" help="semver without the v, e.g. 0.2.0"
 '''
-env = { GOWORK = "off", CGO_ENABLED = "0", GOOS = "linux", GOARCH = "amd64" }
+env = { GOWORK = "off", CGO_ENABLED = "0", GOOS = "linux" }
 run = '''
 set -euo pipefail
 v=$usage_version
@@ -39,11 +39,15 @@ git fetch -q origin
 grep -q '=> ../' go.mod && { echo "release: go.mod replaces a module with a local path; pin the fork instead" >&2; exit 1; }
 hk check --all
 rm -rf dist && mkdir dist
-go build -trimpath -ldflags "-s -w" -o dist/wa-sip .
-tar -C dist -czf dist/wa-sip-linux-x86_64.tar.gz wa-sip
+# aarch64 for Raspberry Pis; asset names carry the arch mise's github backend matches.
+for arch in amd64:x86_64 arm64:aarch64; do
+  mkdir "dist/${arch#*:}"
+  GOARCH=${arch%:*} go build -trimpath -ldflags "-s -w" -o "dist/${arch#*:}/wa-sip" .
+  tar -C "dist/${arch#*:}" -czf "dist/wa-sip-linux-${arch#*:}.tar.gz" wa-sip
+done
 git tag -a "v$v" -m "v$v"
 git push -q origin "v$v"
-gh release create "v$v" dist/wa-sip-linux-x86_64.tar.gz --title "v$v" --generate-notes
+gh release create "v$v" dist/wa-sip-linux-*.tar.gz --title "v$v" --generate-notes
 '''
 
 [tasks.deploy]
