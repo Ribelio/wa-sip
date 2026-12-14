@@ -82,7 +82,6 @@ func runServe(ctx context.Context, args []string) error {
 		mc:    mc,
 		auth:  diago.NewDigestServer(),
 		creds: diago.DigestAuth{Username: *user, Password: password, Realm: realm, Expire: 30 * time.Second},
-		busy:  make(chan struct{}, 1),
 		saved: *storePath + ".contact",
 	}
 	// The last contact survives a restart: Linphone believes it is signed in for its
@@ -91,6 +90,9 @@ func runServe(ctx context.Context, args []string) error {
 		var u sip.Uri
 		if sip.ParseUri(strings.TrimSpace(string(b)), &u) == nil {
 			g.contact = &u
+			if fi, err := os.Stat(g.saved); err == nil {
+				g.registeredAt = fi.ModTime().UTC().Truncate(time.Second)
+			}
 			g.log.Info().Str("contact", u.String()).Msg("phone restored from last run")
 		}
 	}
@@ -103,7 +105,13 @@ func runServe(ctx context.Context, args []string) error {
 	)
 	mc.OnIncomingCall(func(call *meowcaller.Call) { go g.fromWhatsApp(ctx, call) })
 
-	g.log.Info().Str("sip", fmt.Sprintf("%s:%d", *ip, *port)).Str("user", *user).Msg("waiting for the phone to register and for calls")
+	statusLn, err := listenStatus(*storePath+".sock", g.state)
+	if err != nil {
+		return fmt.Errorf("status socket: %w", err)
+	}
+	defer statusLn.Close()
+
+	g.log.Info().Str("sip", fmt.Sprintf("%s:%d", *ip, *port)).Str("user", *user).Str("status", *storePath+".sock").Msg("waiting for the phone to register and for calls")
 	return g.dg.Serve(ctx, g.fromPhone)
 }
 
@@ -114,11 +122,12 @@ type gateway struct {
 	dg    *diago.Diago
 	auth  *diago.DigestAuthServer
 	creds diago.DigestAuth
-	busy  chan struct{} // holds a token while a call is up
 
-	mu      sync.Mutex
-	contact *sip.Uri // where the phone said it can be reached
-	saved   string   // file keeping contact across restarts
+	mu           sync.Mutex
+	contact      *sip.Uri  // where the phone said it can be reached
+	registeredAt time.Time // when contact was last registered (zero if none)
+	saved        string    // file keeping contact across restarts
+	call         *liveCall // non-nil while a call is ringing or bridged
 }
 
 // onRegister is the whole registrar: one account, one contact, kept in memory.
@@ -148,12 +157,14 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 		cleared := g.contact != nil && g.contact.HostPort() == c.Address.HostPort()
 		if cleared {
 			g.contact = nil
+			g.registeredAt = time.Time{}
 			os.Remove(g.saved)
 		}
 		g.log.Info().Str("contact", c.Address.String()).Bool("cleared", cleared).Msg("phone unregistered")
 	} else {
 		addr := c.Address.Clone()
 		g.contact = addr
+		g.registeredAt = time.Now().UTC().Truncate(time.Second)
 		if err := os.WriteFile(g.saved, []byte(addr.String()), 0o600); err != nil {
 			g.log.Warn().Err(err).Msg("saving the phone contact failed")
 		}
@@ -200,6 +211,39 @@ func (g *gateway) phone() *sip.Uri {
 	return g.contact.Clone()
 }
 
+// startCall claims the single call slot; returns false if another call is already up.
+func (g *gateway) startCall(dir, peer string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.call != nil {
+		return false
+	}
+	g.call = &liveCall{Dir: dir, Peer: peer, Since: time.Now().UTC().Truncate(time.Second)}
+	return true
+}
+
+func (g *gateway) endCall() {
+	g.mu.Lock()
+	g.call = nil
+	g.mu.Unlock()
+}
+
+func (g *gateway) state() serveState {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := serveState{Running: true}
+	if g.call != nil {
+		c := *g.call
+		st.CallLive = true
+		st.Call = &c
+	}
+	if !g.registeredAt.IsZero() {
+		t := g.registeredAt
+		st.PhoneRegisteredAt = &t
+	}
+	return st
+}
+
 // fromWhatsApp rings the phone for an incoming WhatsApp call and bridges it on answer.
 func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 	l := g.log.With().Str("call", call.ID()).Str("dir", "in").Logger()
@@ -209,20 +253,18 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 		_ = call.Reject()
 		return
 	}
-	select {
-	case g.busy <- struct{}{}:
-		defer func() { <-g.busy }()
-	default:
+	number, name := g.callerID(ctx, call.Peer())
+	if !g.startCall("in", number) {
 		l.Info().Msg("busy, rejecting")
 		_ = call.Reject()
 		return
 	}
+	defer g.endCall()
 
 	callCtx, hangup := context.WithCancel(ctx)
 	defer hangup()
 	call.OnEnd(func(reason string) { l.Info().Str("reason", reason).Msg("whatsapp side ended"); hangup() })
 
-	number, name := g.callerID(ctx, call.Peer())
 	l = l.With().Str("from", number).Logger()
 	l.Info().Str("name", name).Msg("incoming call, ringing the phone")
 	ringCtx, stopRing := context.WithTimeout(callCtx, ringTimeout)
@@ -273,13 +315,11 @@ func (g *gateway) fromPhone(in *diago.DialogServerSession) {
 		_ = in.Respond(sip.StatusNotFound, "Dial a phone number", nil)
 		return
 	}
-	select {
-	case g.busy <- struct{}{}:
-		defer func() { <-g.busy }()
-	default:
+	if !g.startCall("out", "+"+number) {
 		_ = in.Respond(sip.StatusBusyHere, "Busy Here", nil)
 		return
 	}
+	defer g.endCall()
 	l = l.With().Str("to", number).Logger()
 	_ = in.Trying()
 

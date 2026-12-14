@@ -34,6 +34,7 @@ Usage:
   wa-sip pair [-store FILE]   link this gateway as a WhatsApp device (prints a QR)
   wa-sip echo [-store FILE]   answer incoming calls and play the caller's voice back
   wa-sip serve [flags]        bridge calls to one registered SIP phone
+  wa-sip status [flags]       report whether serve is running and a call is live
 
 Run "wa-sip <command> -h" for a command's flags.
 `
@@ -56,6 +57,8 @@ func main() {
 		err = runEcho(ctx, os.Args[2:])
 	case "serve":
 		err = runServe(ctx, os.Args[2:])
+	case "status":
+		os.Exit(runStatus(os.Args[2:]))
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		return
@@ -71,15 +74,20 @@ func main() {
 
 var verbose bool
 
-func newFlags(name, about, example string) (*flag.FlagSet, *string) {
+func storeFlags(name, about, example string) (*flag.FlagSet, *string) {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	storePath := fs.String("store", "wa-sip.db", "SQLite file holding the WhatsApp device session")
-	fs.BoolVar(&verbose, "v", false, "log WhatsApp protocol debug output")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "%s\n\nUsage: wa-sip %s [flags]\n\nFlags:\n", about, name)
 		fs.PrintDefaults()
 		fmt.Fprintf(fs.Output(), "\nExample:\n  %s\n", example)
 	}
+	return fs, storePath
+}
+
+func newFlags(name, about, example string) (*flag.FlagSet, *string) {
+	fs, storePath := storeFlags(name, about, example)
+	fs.BoolVar(&verbose, "v", false, "log WhatsApp protocol debug output")
 	return fs, storePath
 }
 
