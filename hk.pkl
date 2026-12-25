@@ -1,44 +1,22 @@
-amends "package://github.com/jdx/hk/releases/download/v2.2.0/hk@2.2.0#/Config.pkl"
+amends "package://github.com/Ribelio/hk-base/releases/download/v1.1.1/hk-base@1.1.1#/base.pkl"
+import "hk:/Builtins.pkl"
 
 // Every step reports, so one run shows every failure rather than the first.
 fail_fast = false
 
-local gofmt = new Step {
-  glob = List("*.go")
-  check = "sh -c 'out=$(gofmt -l {{files}}); [ -z \"$out\" ] || { echo \"gofmt needed:\"; echo \"$out\"; exit 1; }'"
-  fix = "gofmt -w {{files}}"
+steps {
+  ["gofmt"] = Builtins.go_fmt
+  ["vet"] = Builtins.go_vet
+  ["tests"] {
+    glob = List("*.go", "go.mod", "go.sum")
+    check = "go test ./..."
+  }
 }
 
-local vet = new Step {
-  glob = List("*.go", "go.mod", "go.sum")
-  check = "go vet ./..."
-}
-
-local tests = new Step {
-  glob = List("*.go", "go.mod", "go.sum")
-  check = "go test ./..."
-}
-
-// pre-commit stays fast: format and vet. The gate adds the tests.
-local fast = new Mapping<String, Step> {
-  ["gofmt"] = gofmt
-  ["vet"] = vet
-}
-
+// pre-commit stays fast: hygiene, format and vet. The gate adds the tests.
 hooks {
   ["pre-commit"] {
     fix = true
-    steps = fast
-  }
-  ["check"] {
-    steps {
-      ["gofmt"] = gofmt
-      ["vet"] = vet
-      ["tests"] = tests
-    }
-  }
-  ["fix"] {
-    fix = true
-    steps = fast
+    steps = steps.toMap().filter((name, _) -> name != "tests").toMapping()
   }
 }
