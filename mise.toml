@@ -29,21 +29,34 @@ description = "The gate: gofmt, go vet, go test (hk check)"
 run = "hk check --all"
 
 [tasks.release]
-description = "Gate and tag vX.Y.Z from a clean, pushed tree; the release workflow builds, publishes and signs it"
+description = "Gate main, push it with its vX.Y.Z tag, and wait until the release workflow has built, published and signed it"
 usage = '''
-arg "<version>" help="semver without the v, e.g. 0.2.0"
+arg "[version]" help="semver without the v, e.g. 0.3.0; default the next patch"
 '''
 env = { GOWORK = "off" }
 run = '''
 set -euo pipefail
-v=$usage_version
-[[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release: '$v' is not X.Y.Z" >&2; exit 2; }
-[ -z "$(git status --porcelain)" ] || { echo "release: commit or stash first; the release is built from HEAD" >&2; exit 1; }
-git fetch -q origin
-[ -n "$(git branch -r --contains HEAD)" ] || { echo "release: push HEAD first" >&2; exit 1; }
+die() { echo "release: $1" >&2; exit 1; }
+[ "$(git branch --show-current)" = main ] || die "switch to main first"
+[ -z "$(git status --porcelain)" ] || die "commit or stash first; the release is built from HEAD"
+git fetch -q --tags origin
+git merge-base --is-ancestor origin/main HEAD || die "origin/main has commits main lacks; rebase first"
+last=$(git describe --tags --abbrev=0 --match 'v*')
+[ "$(git rev-parse "$last^{commit}")" != "$(git rev-parse HEAD)" ] || die "$last is already HEAD"
+v=${usage_version:-${last%.*}.$((${last##*.} + 1))}
+v=${v#v}
+[[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "'$v' is not X.Y.Z"
 grep -q '=> ../' go.mod && { echo "release: go.mod replaces a module with a local path; pin the fork instead" >&2; exit 1; }
 hk check --all
 git tag -a "v$v" -m "v$v"
-git push -q origin "v$v"
-echo "release: v$v pushed; follow it with: gh run watch -R Ribelio/wa-sip \$(gh run list -R Ribelio/wa-sip -w release -L1 --json databaseId -q '.[0].databaseId')"
+git push -q --atomic origin main "v$v" || { git tag -d "v$v" >/dev/null; die "the push was refused"; }
+echo "release: v$v pushed; waiting for the workflow (about 3 minutes)"
+for _ in $(seq 30); do
+  id=$(gh run list -R Ribelio/wa-sip -w release --branch "v$v" -L1 --json databaseId -q '.[0].databaseId // ""')
+  [ -n "$id" ] && break
+  sleep 2
+done
+[ -n "$id" ] || die "no workflow run appeared for v$v"
+gh run watch "$id" -R Ribelio/wa-sip --exit-status --interval 10 >/dev/null || die "the workflow failed: gh run view $id -R Ribelio/wa-sip --log-failed"
+echo "release: v$v is published and signed"
 '''
