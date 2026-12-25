@@ -21,7 +21,20 @@ func TestQueueDelaysThenReplaysInOrderWithoutBlocking(t *testing.T) {
 	if f, _ := q.ReadFrame(); f != nil {
 		t.Fatalf("empty queue: got %v, want silence", f)
 	}
-	for range 100 { // overflow drops instead of blocking
-		q.WriteFrame([]float32{0})
+}
+
+// A burst after a network gap must not delay the rest of the call.
+func TestQueueKeepsTheLatestAudioAfterABurst(t *testing.T) {
+	q := newFrameQueue(0)
+	const burst = 100
+	for i := range burst {
+		q.WriteFrame([]float32{float32(i)})
+	}
+	for i := burst; i < burst+50; i++ {
+		f, _ := q.ReadFrame()
+		if want := float32(i - maxBacklogFrames); f == nil || f[0] != want {
+			t.Fatalf("got frame %v, want %v: %d frames behind the speaker", f, want, maxBacklogFrames)
+		}
+		q.WriteFrame([]float32{float32(i)})
 	}
 }

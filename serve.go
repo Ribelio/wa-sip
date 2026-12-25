@@ -392,21 +392,14 @@ func (g *gateway) bridge(ctx context.Context, l zerolog.Logger, call *meowcaller
 		// diago's writer blocks 20 ms per packet to pace RTP, so it must not run on
 		// meowcaller's delivery goroutine: frames are handed over a short queue and a
 		// writer goroutine sends steady 20 ms packets, silence when the queue is empty.
-		frames := make(chan []float32, 3) // ≤180 ms of latency
-		call.Receive(meowcaller.SinkFunc(func(frame []float32) {
-			select {
-			case frames <- append([]float32(nil), frame...):
-			default: // writer behind: drop rather than build latency
-			}
-		}))
+		toPhone := newFrameQueue(0)
+		call.Receive(toPhone)
 		go func() {
 			silence := make([]float32, meowcaller.FrameSamples)
 			for ctx.Err() == nil {
-				pcm := silence
-				select {
-				case f := <-frames:
-					pcm = f
-				default:
+				pcm, _ := toPhone.ReadFrame()
+				if pcm == nil {
+					pcm = silence
 				}
 				for i := 0; i+packetSamples <= len(pcm); i += packetSamples {
 					if _, err := w.Write(enc.encode(pcm[i : i+packetSamples])); err != nil {
@@ -425,8 +418,8 @@ func (g *gateway) bridge(ctx context.Context, l zerolog.Logger, call *meowcaller
 		l.Error().Err(err).Msg("whatsapp-bound audio unavailable")
 		return
 	}
-	q := newFrameQueue(0)
-	call.Play(q)
+	toWhatsApp := newFrameQueue(0)
+	call.Play(toWhatsApp)
 	go func() {
 		var acc []float32
 		buf := make([]byte, media.RTPBufSize)
@@ -443,7 +436,7 @@ func (g *gateway) bridge(ctx context.Context, l zerolog.Logger, call *meowcaller
 			}
 			acc = append(acc, dec.decode(buf[:n])...)
 			for len(acc) >= meowcaller.FrameSamples {
-				q.WriteFrame(acc[:meowcaller.FrameSamples])
+				toWhatsApp.WriteFrame(acc[:meowcaller.FrameSamples])
 				acc = acc[meowcaller.FrameSamples:]
 			}
 		}
