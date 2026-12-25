@@ -82,6 +82,8 @@ func runServe(ctx context.Context, args []string) error {
 		mc:    mc,
 		auth:  diago.NewDigestServer(),
 		creds: diago.DigestAuth{Username: *user, Password: password, Realm: realm, Expire: 30 * time.Second},
+		ip:    *ip,
+		port:  *port,
 		saved: *storePath + ".contact",
 	}
 	// The last contact survives a restart: Linphone believes it is signed in for its
@@ -122,12 +124,26 @@ type gateway struct {
 	dg    *diago.Diago
 	auth  *diago.DigestAuthServer
 	creds diago.DigestAuth
+	ip    string
+	port  int
 
 	mu           sync.Mutex
 	contact      *sip.Uri  // where the phone said it can be reached
 	registeredAt time.Time // when contact was last registered (zero if none)
 	saved        string    // file keeping contact across restarts
 	call         *liveCall // non-nil while a call is ringing or bridged
+}
+
+func (g *gateway) incomingFrom(number, name string) *sip.FromHeader {
+	port := 0
+	if g.port != 0 && g.port != 5060 {
+		port = g.port
+	}
+	return &sip.FromHeader{
+		DisplayName: quotedName(name),
+		Address:     sip.Uri{User: number, Host: cmp.Or(g.ip, g.creds.Realm), Port: port},
+		Params:      param("tag", sip.GenerateTagN(16)),
+	}
 }
 
 // onRegister is the whole registrar: one account, one contact, kept in memory.
@@ -268,11 +284,7 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 	l = l.With().Str("from", number).Logger()
 	l.Info().Str("name", name).Msg("incoming call, ringing the phone")
 	ringCtx, stopRing := context.WithTimeout(callCtx, ringTimeout)
-	d, med, err := g.dg.Invite(ringCtx, *contact, diago.InviteOptions{Headers: []sip.Header{&sip.FromHeader{
-		DisplayName: quotedName(name),
-		Address:     sip.Uri{User: number, Host: g.creds.Realm},
-		Params:      param("tag", sip.GenerateTagN(16)),
-	}}})
+	d, med, err := g.dg.Invite(ringCtx, *contact, diago.InviteOptions{Headers: []sip.Header{g.incomingFrom(number, name)}})
 	stopRing()
 	if err != nil {
 		l.Info().Err(err).Msg("phone did not answer, rejecting")

@@ -57,3 +57,15 @@ func TestQuotedNameKeepsFromHeaderParseable(t *testing.T) {
 		}
 	}
 }
+
+func TestIncomingFromUsesAdvertisedHost(t *testing.T) {
+	g := &gateway{creds: diago.DigestAuth{Realm: realm}, ip: "192.0.2.10", port: 5060}
+	h := g.incomingFrom("+15555550123", "Alice")
+	if h.Address.User != "+15555550123" || h.Address.Host != "192.0.2.10" || h.Address.Port != 0 {
+		t.Fatalf("got %+v, want user=+15555550123 host=192.0.2.10 port=0", h.Address)
+	}
+	g.port = 5070
+	if got := g.incomingFrom("+15555550123", "Alice").Address.Port; got != 5070 {
+		t.Fatalf("non-default port: got %d, want 5070", got)
+	}
+}
