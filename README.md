@@ -76,7 +76,7 @@ equivalent; the fork goes when none is left.
 To build against a local fork checkout, make a `go.work` (gitignored; releases
 ignore it):
 
-    go work init . && go work edit -replace github.com/purpshell/meowcaller=../meowcaller
+    go work init . && go work edit -replace github.com/purpshell/meowcaller=../forks/meowcaller
 
 To pin a pushed fork commit: `GOWORK=off go mod edit -replace github.com/purpshell/meowcaller=github.com/Ribelio/meowcaller@SHA && GOWORK=off go mod tidy`.
 
