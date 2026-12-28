@@ -1,4 +1,4 @@
-amends "package://github.com/Ribelio/hk-base/releases/download/v1.1.1/hk-base@1.1.1#/base.pkl"
+amends "package://github.com/Ribelio/hk-base/releases/download/v1.2.0/hk-base@1.2.0#/base.pkl"
 import "hk:/Builtins.pkl"
 
 // Every step reports, so one run shows every failure rather than the first.
