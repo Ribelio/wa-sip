@@ -76,15 +76,20 @@ func runServe(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	diagoHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})
+	rtcpLog := newRTCPMediaHandler(diagoHandler)
+	media.SetDefaultLogger(slog.New(rtcpLog))
+
 	g := &gateway{
-		log:   zerolog.Ctx(ctx),
-		wa:    wa,
-		mc:    mc,
-		auth:  diago.NewDigestServer(),
-		creds: diago.DigestAuth{Username: *user, Password: password, Realm: realm, Expire: 30 * time.Second},
-		ip:    *ip,
-		port:  *port,
-		saved: *storePath + ".contact",
+		log:     zerolog.Ctx(ctx),
+		wa:      wa,
+		mc:      mc,
+		auth:    diago.NewDigestServer(),
+		creds:   diago.DigestAuth{Username: *user, Password: password, Realm: realm, Expire: 30 * time.Second},
+		ip:      *ip,
+		port:    *port,
+		saved:   *storePath + ".contact",
+		rtcpLog: rtcpLog,
 	}
 	// The last contact survives a restart: Linphone believes it is signed in for its
 	// whole expiry and would not re-register until then.
@@ -101,7 +106,7 @@ func runServe(ctx context.Context, args []string) error {
 	srv.OnRegister(g.onRegister)
 	g.dg = diago.NewDiago(ua,
 		diago.WithServer(srv),
-		diago.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))),
+		diago.WithLogger(slog.New(diagoHandler)),
 		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: *ip, BindPort: *port}),
 		diago.WithMediaConfig(diago.MediaConfig{Codecs: offeredCodecs}),
 	)
@@ -128,10 +133,11 @@ type gateway struct {
 	port  int
 
 	mu           sync.Mutex
-	contact      *sip.Uri  // where the phone said it can be reached
-	registeredAt time.Time // when contact was last registered (zero if none)
-	saved        string    // file keeping contact across restarts
-	call         *liveCall // non-nil while a call is ringing or bridged
+	contact      *sip.Uri          // where the phone said it can be reached
+	registeredAt time.Time         // when contact was last registered (zero if none)
+	saved        string            // file keeping contact across restarts
+	call         *liveCall         // non-nil while a call is ringing or bridged
+	rtcpLog      *rtcpMediaHandler // rate-limits diago's RTCP unmarshal errors per call
 }
 
 func (g *gateway) incomingFrom(number, name string) *sip.FromHeader {
@@ -235,6 +241,7 @@ func (g *gateway) startCall(dir, peer string) bool {
 		return false
 	}
 	g.call = &liveCall{Dir: dir, Peer: peer, Since: time.Now().UTC().Truncate(time.Second)}
+	g.rtcpLog.reset()
 	return true
 }
 
@@ -242,6 +249,7 @@ func (g *gateway) endCall() {
 	g.mu.Lock()
 	g.call = nil
 	g.mu.Unlock()
+	g.rtcpLog.flush()
 }
 
 func (g *gateway) state() serveState {
@@ -478,4 +486,115 @@ func param(k, v string) sip.HeaderParams {
 	p := sip.NewParams()
 	p.Add(k, v)
 	return p
+}
+
+// diago/media/rtp_session.go logs this at ERROR for every unparsable datagram on
+// the RTCP port. Linphone (mediastreamer2) sends dummy STUN Binding Requests every
+// 500 ms on the RTCP port until it receives RTCP, which have version 0 instead of 2
+// and fail pion/rtcp with "rtcp: invalid packet version".
+const rtcpUnmarshalErrMsg = "RTCP Unmarshal error. Continue listen"
+
+type rtcpMediaHandler struct {
+	next  slog.Handler
+	state *rtcpErrState
+}
+
+type rtcpErrState struct {
+	mu       sync.Mutex
+	count    int
+	firstErr string
+}
+
+func newRTCPMediaHandler(next slog.Handler) *rtcpMediaHandler {
+	return &rtcpMediaHandler{next: next, state: &rtcpErrState{}}
+}
+
+func (h *rtcpMediaHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *rtcpMediaHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message != rtcpUnmarshalErrMsg {
+		return h.next.Handle(ctx, r)
+	}
+	reason := rtcpErrorReason(r)
+	h.state.mu.Lock()
+	h.state.count++
+	n := h.state.count
+	if n == 1 {
+		h.state.firstErr = reason
+	}
+	h.state.mu.Unlock()
+	if n > 1 {
+		return nil
+	}
+	warn := slog.NewRecord(r.Time, slog.LevelWarn, "ignoring unparsable RTCP packets for this call", r.PC)
+	if reason != "" {
+		warn.AddAttrs(slog.String("error", reason))
+	}
+	return h.next.Handle(ctx, warn)
+}
+
+func (h *rtcpMediaHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &rtcpMediaHandler{next: h.next.WithAttrs(attrs), state: h.state}
+}
+
+func (h *rtcpMediaHandler) WithGroup(name string) slog.Handler {
+	return &rtcpMediaHandler{next: h.next.WithGroup(name), state: h.state}
+}
+
+func (h *rtcpMediaHandler) reset() {
+	if h == nil {
+		return
+	}
+	h.state.mu.Lock()
+	h.state.count = 0
+	h.state.firstErr = ""
+	h.state.mu.Unlock()
+}
+
+func (h *rtcpMediaHandler) flush() {
+	if h == nil {
+		return
+	}
+	h.state.mu.Lock()
+	n := h.state.count
+	firstErr := h.state.firstErr
+	h.state.count = 0
+	h.state.firstErr = ""
+	h.state.mu.Unlock()
+	if n == 0 {
+		return
+	}
+	rec := slog.NewRecord(time.Now(), slog.LevelWarn, "unparsable RTCP packets ignored during call", 0)
+	rec.AddAttrs(slog.Int("count", n))
+	if firstErr != "" {
+		rec.AddAttrs(slog.String("error", firstErr))
+	}
+	_ = h.next.Handle(context.Background(), rec)
+}
+
+// rtcpErrorReason drops diago's generic "rtcp: failed to unmarshal" wrapper line
+// from errors.Join so the log carries the underlying parse error.
+func rtcpErrorReason(r slog.Record) string {
+	var raw string
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "error" {
+			raw = a.Value.String()
+			return false
+		}
+		return true
+	})
+	var parts []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "rtcp: failed to unmarshal" {
+			continue
+		}
+		parts = append(parts, line)
+	}
+	if len(parts) == 0 {
+		return strings.TrimSpace(raw)
+	}
+	return strings.Join(parts, "; ")
 }
