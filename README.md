@@ -86,8 +86,8 @@ To pin a pushed fork commit: `GOWORK=off go mod edit -replace github.com/purpshe
 `serve -v` adds the per-packet audio trace (`TRC`, ~16,000 lines a minute in a
 call). One call reads top to bottom:
 
-- `incoming call, ringing the phone`, then `answered on the phone, bridging` or `phone did not answer, rejecting` with the phone's SIP reply: `486 Busy here` means the phone still had a call up; a timeout means it was unreachable.
-- `no phone registered`: no device has signed in, or the last one signed out. `phone restored from last run`: after a restart wa-sip rings the contact saved in `<store>.contact`.
+- `incoming call, ringing the phone`, then `answered on the phone, bridging`, `phone declined, rejecting` (only on SIP `603 Decline`), or `phone did not answer, leaving call open` with the phone's SIP reply: `486 Busy here` means the phone still had a call up; a timeout means it was unreachable. Unreachable or busy phones do not reject the WhatsApp call, so other devices on the account keep ringing.
+- `group call, ignoring`, `own-account call, ignoring`, `no phone registered, ignoring`, `busy, ignoring`: wa-sip stayed passive on the offer (no preaccept, no reject). `phone restored from last run`: after a restart wa-sip rings the contact saved in `<store>.contact`.
 - `no audio from the phone gap=...`: the phone's network dropped mid-call (Wi-Fi, tunnel).
 - `whatsapp side ended reason=...`: the WhatsApp peer or its network ended it; `phone hung up`: the phone did.
 - `hanging up the phone failed`: the phone never got the BYE and keeps the call open until its no-audio timeout, answering callbacks busy meanwhile.

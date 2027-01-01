@@ -149,7 +149,17 @@ func runEcho(ctx context.Context, args []string) error {
 	fs.Parse(args)
 	log := zerolog.Ctx(ctx)
 
-	wa, mc, err := connect(ctx, *storePath)
+	wa, mc, err := connect(ctx, *storePath, func(wa *whatsmeow.Client, offer meowcaller.IncomingOffer) bool {
+		if offer.Group {
+			log.Info().Str("call", offer.CallID).Msg("group call, ignoring")
+			return false
+		}
+		if isOwnAccount(offerCreator(offer), wa.Store.GetLID(), wa.Store.GetJID()) {
+			log.Info().Str("call", offer.CallID).Msg("own-account call, ignoring")
+			return false
+		}
+		return true
+	})
 	if err != nil {
 		return err
 	}
@@ -211,7 +221,7 @@ func openClient(ctx context.Context, storePath string) (*whatsmeow.Client, error
 // connect logs in an already-paired store and announces presence, without which the
 // server does not deliver call signaling. meowcaller must hook the client before it
 // connects, so the call client is built here.
-func connect(ctx context.Context, storePath string) (*whatsmeow.Client, *meowcaller.Client, error) {
+func connect(ctx context.Context, storePath string, gate func(*whatsmeow.Client, meowcaller.IncomingOffer) bool) (*whatsmeow.Client, *meowcaller.Client, error) {
 	wa, err := openClient(ctx, storePath)
 	if err != nil {
 		return nil, nil, err
@@ -233,7 +243,13 @@ func connect(ctx context.Context, storePath string) (*whatsmeow.Client, *meowcal
 			}
 		}
 	})
-	mc := meowcaller.NewClient(wa, meowcaller.WithLogger(*zerolog.Ctx(ctx)))
+	opts := []meowcaller.Option{meowcaller.WithLogger(*zerolog.Ctx(ctx))}
+	if gate != nil {
+		opts = append(opts, meowcaller.WithOfferGate(func(offer meowcaller.IncomingOffer) bool {
+			return gate(wa, offer)
+		}))
+	}
+	mc := meowcaller.NewClient(wa, opts...)
 	if err := wa.Connect(); err != nil {
 		return nil, nil, fmt.Errorf("connect: %w", err)
 	}
@@ -285,6 +301,26 @@ func reconnectOutdated(ctx context.Context, wa *whatsmeow.Client) {
 		case <-time.After(delay):
 		}
 	}
+}
+
+func offerCreator(offer meowcaller.IncomingOffer) types.JID {
+	if !offer.Creator.IsEmpty() {
+		return offer.Creator
+	}
+	return offer.From
+}
+
+func isOwnAccount(jid types.JID, self ...types.JID) bool {
+	target := jid.ToNonAD()
+	if target.IsEmpty() {
+		return false
+	}
+	for _, s := range self {
+		if s = s.ToNonAD(); !s.IsEmpty() && s == target {
+			return true
+		}
+	}
+	return false
 }
 
 // waitUntilReady waits for events.Connected, which survives the expected disconnect

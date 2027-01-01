@@ -26,9 +26,10 @@ import (
 )
 
 const (
-	realm       = "wa-sip"
-	ringTimeout = 45 * time.Second
-	phoneGap    = 2 * time.Second
+	realm                  = "wa-sip"
+	ringTimeout            = 45 * time.Second
+	unreachableCancelGrace = time.Second
+	phoneGap               = 2 * time.Second
 )
 
 func runServe(ctx context.Context, args []string) error {
@@ -62,12 +63,6 @@ func runServe(ctx context.Context, args []string) error {
 
 	media.SDPCodecPreferLocalOrder = 1 // answer with our order: G.722 whenever the phone offers it
 
-	wa, mc, err := connect(ctx, *storePath)
-	if err != nil {
-		return err
-	}
-	defer wa.Disconnect()
-
 	ua, err := sipgo.NewUA(sipgo.WithUserAgent("wa-sip"))
 	if err != nil {
 		return err
@@ -82,8 +77,6 @@ func runServe(ctx context.Context, args []string) error {
 
 	g := &gateway{
 		log:     zerolog.Ctx(ctx),
-		wa:      wa,
-		mc:      mc,
 		auth:    diago.NewDigestServer(),
 		creds:   diago.DigestAuth{Username: *user, Password: password, Realm: realm, Expire: 30 * time.Second},
 		ip:      *ip,
@@ -110,6 +103,16 @@ func runServe(ctx context.Context, args []string) error {
 		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: *ip, BindPort: *port}),
 		diago.WithMediaConfig(diago.MediaConfig{Codecs: offeredCodecs}),
 	)
+
+	wa, mc, err := connect(ctx, *storePath, func(wa *whatsmeow.Client, offer meowcaller.IncomingOffer) bool {
+		return g.allowOffer(offer, wa.Store.GetLID(), wa.Store.GetJID())
+	})
+	if err != nil {
+		return err
+	}
+	defer wa.Disconnect()
+	g.wa = wa
+	g.mc = mc
 	mc.OnIncomingCall(func(call *meowcaller.Call) { go g.fromWhatsApp(ctx, call) })
 
 	statusLn, err := listenStatus(*storePath+".sock", g.state)
@@ -233,6 +236,37 @@ func (g *gateway) phone() *sip.Uri {
 	return g.contact.Clone()
 }
 
+func (g *gateway) busy() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.call != nil
+}
+
+// allowOffer decides whether meowcaller should engage with an inbound offer.
+// Refusing keeps this linked device passive (no preaccept, no reject), so
+// group calls, calls started on another device, and calls while no phone is
+// ready stay untouched for the rest of the account.
+func (g *gateway) allowOffer(offer meowcaller.IncomingOffer, self ...types.JID) bool {
+	l := g.log.With().Str("call", offer.CallID).Str("dir", "in").Logger()
+	if offer.Group {
+		l.Info().Msg("group call, ignoring")
+		return false
+	}
+	if isOwnAccount(offerCreator(offer), self...) {
+		l.Info().Msg("own-account call, ignoring")
+		return false
+	}
+	if g.phone() == nil {
+		l.Info().Msg("no phone registered, ignoring")
+		return false
+	}
+	if g.busy() {
+		l.Info().Msg("busy, ignoring")
+		return false
+	}
+	return true
+}
+
 // startCall claims the single call slot; returns false if another call is already up.
 func (g *gateway) startCall(dir, peer string) bool {
 	g.mu.Lock()
@@ -273,14 +307,12 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 	l := g.log.With().Str("call", call.ID()).Str("dir", "in").Logger()
 	contact := g.phone()
 	if contact == nil {
-		l.Info().Msg("no phone registered, rejecting")
-		_ = call.Reject()
+		l.Info().Msg("no phone registered, ignoring")
 		return
 	}
 	number, name := g.callerID(ctx, call.Peer())
 	if !g.startCall("in", number) {
-		l.Info().Msg("busy, rejecting")
-		_ = call.Reject()
+		l.Info().Msg("busy, ignoring")
 		return
 	}
 	defer g.endCall()
@@ -288,15 +320,23 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 	callCtx, hangup := context.WithCancel(ctx)
 	defer hangup()
 	call.OnEnd(func(reason string) { l.Info().Str("reason", reason).Msg("whatsapp side ended"); hangup() })
+	if callCtx.Err() != nil || call.State() == meowcaller.CallPhaseEnded {
+		return
+	}
 
 	l = l.With().Str("from", number).Logger()
 	l.Info().Str("name", name).Msg("incoming call, ringing the phone")
-	ringCtx, stopRing := context.WithTimeout(callCtx, ringTimeout)
-	d, med, err := g.dg.Invite(ringCtx, *contact, diago.InviteOptions{Headers: []sip.Header{g.incomingFrom(number, name)}})
-	stopRing()
+	d, med, err := g.invitePhone(callCtx, *contact, number, name, ringTimeout)
 	if err != nil {
-		l.Info().Err(err).Msg("phone did not answer, rejecting")
-		_ = call.Reject()
+		// Only an explicit decline from the SIP phone rejects on WhatsApp: a bare
+		// <reject> dismisses every other device on the account, so timeouts, busy
+		// replies, unreachable tunnels, and already-ended calls stay unrejected.
+		if callCtx.Err() == nil && inviteDeclined(err) {
+			l.Info().Err(err).Msg("phone declined, rejecting")
+			_ = call.Reject()
+		} else if callCtx.Err() == nil {
+			l.Info().Err(err).Msg("phone did not answer, leaving call open")
+		}
 		return
 	}
 	defer d.Close()
@@ -316,6 +356,93 @@ func (g *gateway) fromWhatsApp(ctx context.Context, call *meowcaller.Call) {
 		l.Info().Msg("phone hung up")
 		_ = call.Hangup()
 	}
+}
+
+// invitePhone rings contact until it answers, declines, times out, or callCtx ends.
+// If callCtx or timeout fires before the phone has sent any SIP response, it waits
+// until at least unreachableCancelGrace has elapsed since the INVITE was sent (so an
+// in-flight 180 Ringing still gets a SIP CANCEL), then force-cancels so sipgo does
+// not hold the call slot for the 32 s Timer_B wait.
+func (g *gateway) invitePhone(callCtx context.Context, contact sip.Uri, number, name string, timeout time.Duration) (*diago.DialogClientSession, *diago.DialogMedia, error) {
+	ringCtx, cancelRing := context.WithCancelCause(context.Background())
+	defer cancelRing(nil)
+
+	sentAt := time.Now()
+	var mu sync.Mutex
+	var gotSIPResponse bool
+	var pendingCause error
+	var graceTimer *time.Timer
+	defer func() {
+		mu.Lock()
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+		mu.Unlock()
+	}()
+
+	stopRing := func(cause error) {
+		mu.Lock()
+		if gotSIPResponse {
+			mu.Unlock()
+			cancelRing(cause)
+			return
+		}
+		if pendingCause != nil {
+			mu.Unlock()
+			return
+		}
+		pendingCause = cause
+		rem := unreachableCancelGrace - time.Since(sentAt)
+		if rem <= 0 {
+			mu.Unlock()
+			cancelRing(sipgo.WaitAnswerForceCancelErr)
+			return
+		}
+		graceTimer = time.AfterFunc(rem, func() {
+			mu.Lock()
+			got := gotSIPResponse
+			mu.Unlock()
+			if !got {
+				cancelRing(sipgo.WaitAnswerForceCancelErr)
+			}
+		})
+		mu.Unlock()
+	}
+
+	stopOnCallEnd := context.AfterFunc(callCtx, func() { stopRing(context.Cause(callCtx)) })
+	defer stopOnCallEnd()
+	ringTimer := time.AfterFunc(timeout, func() { stopRing(context.DeadlineExceeded) })
+	defer ringTimer.Stop()
+
+	return g.dg.Invite(ringCtx, contact, diago.InviteOptions{
+		Headers: []sip.Header{g.incomingFrom(number, name)},
+		OnResponse: func(*sip.Response) error {
+			mu.Lock()
+			gotSIPResponse = true
+			cause := pendingCause
+			if graceTimer != nil {
+				graceTimer.Stop()
+				graceTimer = nil
+			}
+			mu.Unlock()
+			if cause != nil {
+				cancelRing(cause)
+			}
+			return nil
+		},
+	})
+}
+
+func inviteDeclined(err error) bool {
+	var ptr *sipgo.ErrDialogResponse
+	if errors.As(err, &ptr) && ptr != nil && ptr.Res != nil {
+		return ptr.Res.StatusCode == sip.StatusGlobalDecline
+	}
+	var val sipgo.ErrDialogResponse
+	if errors.As(err, &val) && val.Res != nil {
+		return val.Res.StatusCode == sip.StatusGlobalDecline
+	}
+	return false
 }
 
 // fromPhone places a WhatsApp call to the number the phone dialed.
