@@ -151,7 +151,7 @@ func (g *gateway) incomingFrom(number, name string) *sip.FromHeader {
 	return &sip.FromHeader{
 		DisplayName: quotedName(name),
 		Address:     sip.Uri{User: number, Host: cmp.Or(g.ip, g.creds.Realm), Port: port},
-		Params:      param("tag", sip.GenerateTagN(16)),
+		Params:      sip.HeaderParams{{K: "tag", V: sip.GenerateTagN(16)}},
 	}
 }
 
@@ -194,7 +194,7 @@ func (g *gateway) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 			g.log.Warn().Err(err).Msg("saving the phone contact failed")
 		}
 		g.log.Info().Str("contact", addr.String()).Int("expires_s", secs).Msg("phone registered")
-		res.AppendHeader(&sip.ContactHeader{Address: *addr, Params: param("expires", strconv.Itoa(secs))})
+		res.AppendHeader(&sip.ContactHeader{Address: *addr, Params: sip.HeaderParams{{K: "expires", V: strconv.Itoa(secs)}}})
 	}
 	g.mu.Unlock()
 	tx.Respond(res)
@@ -434,12 +434,10 @@ func (g *gateway) invitePhone(callCtx context.Context, contact sip.Uri, number, 
 }
 
 func inviteDeclined(err error) bool {
-	var ptr *sipgo.ErrDialogResponse
-	if errors.As(err, &ptr) && ptr != nil && ptr.Res != nil {
+	if ptr, ok := errors.AsType[*sipgo.ErrDialogResponse](err); ok && ptr != nil && ptr.Res != nil {
 		return ptr.Res.StatusCode == sip.StatusGlobalDecline
 	}
-	var val sipgo.ErrDialogResponse
-	if errors.As(err, &val) && val.Res != nil {
+	if val, ok := errors.AsType[sipgo.ErrDialogResponse](err); ok && val.Res != nil {
 		return val.Res.StatusCode == sip.StatusGlobalDecline
 	}
 	return false
@@ -609,12 +607,6 @@ func quotedName(s string) string {
 	}, strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s))
 }
 
-func param(k, v string) sip.HeaderParams {
-	p := sip.NewParams()
-	p.Add(k, v)
-	return p
-}
-
 // diago/media/rtp_session.go logs this at ERROR for every unparsable datagram on
 // the RTCP port. Linphone (mediastreamer2) sends dummy STUN Binding Requests every
 // 500 ms on the RTCP port until it receives RTCP, which have version 0 instead of 2
@@ -713,7 +705,7 @@ func rtcpErrorReason(r slog.Record) string {
 		return true
 	})
 	var parts []string
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || line == "rtcp: failed to unmarshal" {
 			continue

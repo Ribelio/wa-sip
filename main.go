@@ -23,7 +23,6 @@ import (
 	meowcaller "github.com/purpshell/meowcaller"
 	"github.com/rs/zerolog"
 	"github.com/skip2/go-qrcode"
-	"google.golang.org/protobuf/proto"
 
 	_ "modernc.org/sqlite"
 )
@@ -196,7 +195,7 @@ func runEcho(ctx context.Context, args []string) error {
 
 func openClient(ctx context.Context, storePath string) (*whatsmeow.Client, error) {
 	// Read at pairing time: the linked-device list shows "Google Chrome (Mac OS)".
-	store.DeviceProps.Os = proto.String("Mac OS")
+	store.DeviceProps.Os = new("Mac OS")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
 	refreshWAVersion(ctx)
 

@@ -417,8 +417,7 @@ func TestInvitePhoneDistinguishes603From486(t *testing.T) {
 			}
 			uasPort := probe.LocalAddr().(*net.UDPAddr).Port
 			probe.Close()
-			uasCtx, stopUAS := context.WithCancel(context.Background())
-			defer stopUAS()
+			uasCtx := t.Context()
 			go func() { _ = uasSrv.ListenAndServe(uasCtx, "udp", fmt.Sprintf("127.0.0.1:%d", uasPort)) }()
 			time.Sleep(30 * time.Millisecond)
 
@@ -472,8 +471,7 @@ func TestInvitePhoneReachableSendsCancel(t *testing.T) {
 	}
 	uasPort := probe.LocalAddr().(*net.UDPAddr).Port
 	probe.Close()
-	uasCtx, stopUAS := context.WithCancel(context.Background())
-	defer stopUAS()
+	uasCtx := t.Context()
 	go func() { _ = uasSrv.ListenAndServe(uasCtx, "udp", fmt.Sprintf("127.0.0.1:%d", uasPort)) }()
 	time.Sleep(30 * time.Millisecond)
 
