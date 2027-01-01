@@ -1,2 +1,5 @@
+[default]
+extend-ignore-re = ["[.-][0-9]{14}-[0-9a-f]{12}\\b"]
+
 [default.extend-words]
 pn = "pn"
